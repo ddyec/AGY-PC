@@ -23,6 +23,7 @@ from urllib.parse import urlsplit, parse_qs, quote
 import catalog
 import profiles
 from approvals import ApprovalBridge
+from followups import Followups
 
 MAX_BODY = 256 * 1024
 MAX_FILE = 25 * 1024 * 1024
@@ -36,6 +37,11 @@ class Failure(Exception):
 
 
 class Gateway:
+    failure_type = Failure
+    max_attachments = MAX_ATTACHMENTS
+    max_total = MAX_TOTAL
+    VALID_MODES = ("plan", "accept-edits", "auto")
+    VALID_APPROVALS = ("review", "turbo", "legacy")
     def __init__(self, directory, key, binary, roots, default_model="", command_prefix=None, profile_home=None):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -49,6 +55,7 @@ class Gateway:
         self.env = profiles.environment(self.profile_home)
         self.roots = [Path(r).resolve(strict=True) for r in roots]
         self.default_model = default_model
+        self.print_timeout = (os.environ.get("AGY_PRINT_TIMEOUT") or "").strip() or "0"
         self.lock = threading.RLock()
         self.processes = {}
         self.active = set()
@@ -60,6 +67,7 @@ class Gateway:
         self.db.execute("CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, session TEXT NOT NULL, digest TEXT NOT NULL)")
         self.db.execute("CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, session TEXT NOT NULL, data TEXT NOT NULL)")
         self.db.commit()
+        self.followups = Followups(self)
         self.models_cache = None
         self.limits_cache = None
         self.transcript_state = {}
@@ -68,7 +76,7 @@ class Gateway:
         self.hybrid = HybridBroker(self)
         if self.profile_home:
             self.review_directory = tempfile.TemporaryDirectory(prefix="agy-review-")
-            self.review = ApprovalBridge(Path(self.review_directory.name)/"gate.sock", self.approvals_changed)
+            self.review = ApprovalBridge(Path(self.review_directory.name)/"gate.sock", self.approvals_changed, guidance=self.followups.claim)
         # Never resubmit an admitted prompt after a crash/restart.
         for s in self.sessions():
             if s["running"]:
@@ -94,6 +102,10 @@ class Gateway:
             value.setdefault("baseModel", value["model"][:-(len(effort)+1)] if value["effort"] else value["model"])
             value.setdefault("approvalMode", "legacy")
             value.setdefault("approvals", [])
+            value.setdefault("additionalDirs", [])
+            value.setdefault("sandbox", False)
+            value.setdefault("agent", "")
+            value["inbox"] = self.followups.snapshot(sid)
             return value
 
     def sessions(self):
@@ -111,6 +123,183 @@ class Gateway:
                for root in self.roots if p == root or root in p.parents for part in p.relative_to(root).parts):
             raise Failure(403, "不能将凭据或内部配置目录作为工作区")
         return str(p)
+
+    def normalize_additional_dirs(self, raw_dirs, primary_cwd):
+        if raw_dirs is None:
+            return []
+        if not isinstance(raw_dirs, list) or len(raw_dirs) > 8:
+            raise Failure(400, "最多附加 8 个额外工作目录")
+        result = []
+        for entry in raw_dirs:
+            if not isinstance(entry, str) or not entry.strip():
+                raise Failure(400, "工作目录无效")
+            resolved = self.workspace(entry)
+            if resolved != primary_cwd and resolved not in result:
+                result.append(resolved)
+        return result
+
+    @staticmethod
+    def normalize_agent(raw_agent):
+        if raw_agent is None or raw_agent == "":
+            return ""
+        if (not isinstance(raw_agent, str) or raw_agent.startswith("-")
+                or not re.fullmatch(r"[a-zA-Z0-9_.:/-]{1,80}", raw_agent)):
+            raise Failure(400, "代理名称无效")
+        return raw_agent
+
+    @staticmethod
+    def normalize_sandbox(raw_sandbox):
+        if not isinstance(raw_sandbox, bool):
+            raise Failure(400, "沙箱配置无效")
+        return raw_sandbox
+
+    def cli_conversation_exists(self, cid):
+        if not self.profile_home:
+            return False
+        try:
+            uuid.UUID(cid)
+        except (ValueError, TypeError, AttributeError):
+            return False
+        cli_dir = self.profile_home / ".gemini/antigravity-cli"
+        brain_dir = cli_dir / "brain" / cid
+        if brain_dir.is_dir() and not brain_dir.is_symlink():
+            return True
+        meta_file = cli_dir / "cache/conversation_metadata.json"
+        try:
+            if meta_file.is_file() and not meta_file.is_symlink():
+                meta = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+                if cid in meta.get("conversations", {}):
+                    return True
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        db_path = cli_dir / "conversation_summaries.db"
+        try:
+            if db_path.is_file() and not db_path.is_symlink():
+                with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as cdb:
+                    row = cdb.execute("SELECT 1 FROM conversation_summaries WHERE conversation_id=?", (cid,)).fetchone()
+                    if row:
+                        return True
+        except (sqlite3.Error, OSError):
+            pass
+        return False
+
+    def import_transcript_messages(self, cid):
+        if not self.profile_home:
+            return []
+        try:
+            uuid.UUID(cid)
+        except (ValueError, TypeError, AttributeError):
+            return []
+        transcript = self.profile_home / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs/transcript.jsonl"
+        try:
+            if transcript.is_symlink() or not transcript.is_file():
+                return []
+            stat = transcript.stat()
+            if stat.st_size > 16 * 1024 * 1024:
+                return []
+        except OSError:
+            return []
+        messages = []
+        current_assistant = None
+        try:
+            with transcript.open("r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    kind = obj.get("type")
+                    if kind == "USER_INPUT":
+                        raw_text = str(obj.get("content") or "")
+                        clean_text = raw_text.split("\n\n[Connected build execution capability]\n", 1)[0].strip()
+                        messages.append({"id": str(uuid.uuid4()), "role": "user", "text": clean_text, "attachments": []})
+                        current_assistant = {"id": str(uuid.uuid4()), "role": "assistant", "text": "", "tools": [], "steps": [], "finalText": ""}
+                        messages.append(current_assistant)
+                    elif kind == "PLANNER_RESPONSE" and current_assistant is not None:
+                        idx = obj.get("step_index", 0)
+                        thinking = (obj.get("thinking") or "").strip()
+                        content = obj.get("content") or ""
+                        if thinking or content:
+                            item = {"index": idx, "text": content}
+                            if thinking:
+                                item["thinking"] = thinking
+                            current_assistant["steps"].append(item)
+                        if content.strip():
+                            current_assistant["text"] = content
+                            current_assistant["finalText"] = content
+        except OSError:
+            return []
+        return messages[-100:]
+
+    def list_cli_conversations(self, query_text="", limit=50):
+        if not 1 <= limit <= 100:
+            raise Failure(400, "分页参数无效")
+        if not self.profile_home:
+            return []
+        linked = {s["conversationID"]: s["id"] for s in self.sessions() if s.get("conversationID")}
+        cli_dir = self.profile_home / ".gemini/antigravity-cli"
+        entries = {}
+        db_path = cli_dir / "conversation_summaries.db"
+        try:
+            if db_path.is_file() and not db_path.is_symlink():
+                with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1) as cdb:
+                    rows = cdb.execute(
+                        "SELECT conversation_id, title, preview, step_count, last_modified_time, workspace_uris, agent_name "
+                        "FROM conversation_summaries WHERE parent_conversation_id='' AND nesting_depth=0 AND killed=0 "
+                        "ORDER BY last_modified_time DESC LIMIT 200"
+                    ).fetchall()
+                    for cid, title, preview, step_count, modified, workspace_uris, agent_name in rows:
+                        if not cid:
+                            continue
+                        entries[cid] = {
+                            "conversationID": cid,
+                            "title": (title or "").strip() or "未命名对话",
+                            "preview": (preview or "")[:240],
+                            "stepCount": int(step_count or 0),
+                            "lastModified": str(modified or ""),
+                            "workspaceUris": str(workspace_uris or ""),
+                            "agent": str(agent_name or ""),
+                            "sessionID": linked.get(cid, ""),
+                        }
+        except (sqlite3.Error, OSError):
+            pass
+        meta_file = cli_dir / "cache/conversation_metadata.json"
+        try:
+            if meta_file.is_file() and not meta_file.is_symlink():
+                meta = json.loads(meta_file.read_text(encoding="utf-8", errors="replace"))
+                for cid, raw in (meta.get("conversations") or {}).items():
+                    if cid in entries or not isinstance(raw, dict):
+                        continue
+                    summary = raw.get("summary") or {}
+                    if raw.get("is_internal") or summary.get("Internal"):
+                        continue
+                    uris = summary.get("WorkspaceURIs") or ""
+                    if isinstance(uris, list):
+                        uris = json.dumps(uris, ensure_ascii=False)
+                    entries[cid] = {
+                        "conversationID": cid,
+                        "title": (summary.get("Title") or "").strip() or "未命名对话",
+                        "preview": (summary.get("Preview") or "")[:240],
+                        "stepCount": int(summary.get("NumSteps") or 0),
+                        "lastModified": str(raw.get("last_modified_time") or summary.get("UpdatedAt") or ""),
+                        "workspaceUris": str(uris),
+                        "agent": str(summary.get("AgentName") or ""),
+                        "sessionID": linked.get(cid, ""),
+                    }
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
+        items = list(entries.values())
+        q = (query_text or "").strip().casefold()
+        if q:
+            items = [
+                item for item in items
+                if q in (item["title"] + "\n" + item["preview"] + "\n" + item["workspaceUris"]).casefold()
+            ]
+        items.sort(key=lambda item: item["lastModified"].replace("T", " "), reverse=True)
+        return items[:limit]
 
     def models(self, refresh=False):
         with self.lock:
@@ -226,18 +415,36 @@ class Gateway:
         cwd = self.workspace(body.get("cwd") or str(self.roots[0]))
         model, base, effort = self.resolve_configuration(body)
         mode = body.get("mode", "plan")
-        if mode not in ("plan", "accept-edits"):
+        if mode not in self.VALID_MODES:
             raise Failure(400, "执行模式无效")
         permission = body.get("approvalMode", "legacy")
-        if permission not in ("review", "turbo", "legacy"):
+        if permission not in self.VALID_APPROVALS:
             raise Failure(400, "审批策略无效")
         if permission != "legacy" and self.review is None:
             raise Failure(503, "请先按说明启用独立账号配置和新版审批后端")
+        additional_dirs = self.normalize_additional_dirs(body.get("additionalDirs"), cwd)
+        sandbox = self.normalize_sandbox(body.get("sandbox", False))
+        agent = self.normalize_agent(body.get("agent", ""))
+        cid = body.get("conversationID") or ""
+        messages = []
+        if cid:
+            if not self.profile_home:
+                raise Failure(503, "未启用独立 CLI 配置目录，无法恢复原生对话")
+            try:
+                uuid.UUID(cid)
+            except (ValueError, TypeError, AttributeError):
+                raise Failure(400, "原生对话标识无效")
+            if not self.cli_conversation_exists(cid):
+                raise Failure(404, "指定的 CLI 原生对话不存在")
+            messages = self.import_transcript_messages(cid)
         session = {"id": str(uuid.uuid4()), "name": "新会话", "cwd": cwd, "model": model, "mode": mode,
                    "baseModel": base, "effort": effort, "approvalMode": permission, "approvals": [],
-                   "modified": time.time(), "messages": [], "running": False, "conversationID": "", "error": "", "revision": 0}
+                   "additionalDirs": additional_dirs, "sandbox": sandbox, "agent": agent,
+                   "modified": time.time(), "messages": messages, "running": False, "conversationID": cid, "error": "", "revision": 0}
+        if cid:
+            self.sync_conversation_title(session)
         self.save(session)
-        return session
+        return self.get(session["id"])
 
     def resolve_configuration(self, body, current=None):
         model = body.get("baseModel") or body.get("model") or (current or {}).get("baseModel" if "effort" in body else "model") or self.default_model or self.models()[0]["id"]
@@ -260,6 +467,10 @@ class Gateway:
         return self.get(sid)
 
     def submit(self, sid, body):
+        if body.get("delivery") in ("queue", "steer"):
+            return self.followups.add(sid, body)
+        if body.get("delivery") not in (None, "normal"):
+            raise Failure(400, "发送方式无效")
         prompt = body.get("text", "")
         rid = body.get("requestID", "")
         attachment_ids = body.get("attachments", [])
@@ -306,7 +517,9 @@ class Gateway:
             if attached or referenced:
                 cli_prompt = (prompt or "请查看这些引用的文件或文件夹。") + "\n\nReferenced files and directories (full paths identify the selected context; use reading tools as needed; directory references refer to the whole folder, not a preloaded archive):\n" + references
             s["messages"].append({"id": rid, "role": "user", "text": prompt, "attachments": [self.attachment_info(a) for a in attached] + referenced})
-            s["messages"].append({"id": str(uuid.uuid4()), "role": "assistant", "text": "", "tools": []})
+            s["messages"].append({"id": str(uuid.uuid4()), "role": "assistant", "text": "", "tools": [], "finalText": ""})
+            if not s.get("customName") and (not s.get("name") or s.get("name") == "新会话"):
+                s["name"] = self._derive_fallback_title(prompt, attached + referenced)
             self.sync_conversation_title(s)
             s["running"], s["error"], s["modified"] = True, "", time.time()
             # One transaction admits both the user message and its deduplication key.
@@ -315,6 +528,19 @@ class Gateway:
             self.active.add(sid)
             threading.Thread(target=self.run, args=(sid, cli_prompt), daemon=True).start()
             return s
+
+    @staticmethod
+    def _derive_fallback_title(prompt, refs=None):
+        text = (prompt or "").split("[Connected build execution capability]", 1)[0].strip()
+        text = re.sub(r"[\ufffc\r\n\t]+", " ", text).strip()
+        text = re.sub(r"^(你好[，,。！!\s]*|请问[，,：:\s]*|请帮我|你帮我|帮我|麻烦你|麻烦帮我|请你|把那个|你给我)", "", text).strip()
+        first = re.split(r"[。！？!?；;\n]", text)[0].strip(" ，,、：:")
+        candidate = first or text
+        if candidate:
+            return candidate[:28]
+        if refs:
+            return (refs[0].get("name") or "新会话")[:28]
+        return "新会话"
 
     def sync_transcript(self, s):
         if not self.profile_home or not s.get("conversationID") or not s.get("messages"):
@@ -407,6 +633,13 @@ class Gateway:
         if title and s.get("name") != title[:120]:
             s["name"] = title[:120]
             return True
+        if (not s.get("name") or s.get("name") == "新会话") and s.get("messages"):
+            first_user = next((m for m in s["messages"] if m.get("role") == "user"), None)
+            if first_user:
+                fallback = self._derive_fallback_title(first_user.get("text", ""), first_user.get("attachments", []))
+                if fallback and fallback != "新会话" and s.get("name") != fallback:
+                    s["name"] = fallback
+                    return True
         return False
 
     def refresh_live_transcript(self, sid):
@@ -455,11 +688,14 @@ class Gateway:
             self.sync_conversation_title(s)
             if kind == "result":
                 result = event.get("result", {})
+                resp = result.get("response") or ""
                 non_empty = [st["text"] for st in m.get("steps", []) if st.get("text", "").strip()]
-                if len(non_empty) >= 2 and m.get("tools"):
+                if (len(non_empty) >= 2 and m.get("tools") and (
+                        not resp or (len(resp) > len(non_empty[-1]) and resp.endswith(non_empty[-1]) and non_empty[0].strip() in resp))):
                     m["text"] = non_empty[-1]
-                elif result.get("response"):
-                    m["text"] = result["response"]
+                elif resp:
+                    m["text"] = resp
+                m["finalText"] = m.get("text", "") if resp else ""
                 m["usage"] = result.get("usage", {})
                 s["error"] = result.get("error", "")
                 if result.get("status") != "SUCCESS" and not s["error"]:
@@ -473,8 +709,14 @@ class Gateway:
             s = self.get(sid)
             # stdin keeps the prompt out of process listings; no shell interpolation.
             args = self.prefix + [self.binary, "--input-format", "stream-json", "--output-format", "stream-json",
-                                  "--model", s["baseModel"], "--mode", s["mode"], "--print-timeout", "30m"]
+                                  "--model", s["baseModel"], "--mode", s["mode"], "--print-timeout", self.print_timeout]
             if s["effort"]: args += ["--effort", s["effort"]]
+            if s.get("agent"): args += ["--agent", self.normalize_agent(s["agent"])]
+            for extra_dir in s.get("additionalDirs", []):
+                args += ["--add-dir", self.workspace(extra_dir)]
+            sandbox_enabled = bool(s.get("sandbox", False))
+            if sandbox_enabled:
+                args += ["--sandbox"]
             env = self.env.copy()
             if s["approvalMode"] != "legacy":
                 if self.review is None: raise Failure(503, "审批后端未启用")
@@ -482,10 +724,20 @@ class Gateway:
                 env.update(AGY_IPHONE_PERMISSION=s["approvalMode"], AGY_IPHONE_RUN_TOKEN=run_token,
                            AGY_IPHONE_REVIEW_SOCKET=self.review.path)
                 args += ["--settings", json.dumps({"toolPermission": "always-proceed" if s["approvalMode"] == "turbo" else "request-review",
-                                                  "artifactReviewPolicy": "always-proceed", "enableTerminalSandbox": False})]
+                                                  "artifactReviewPolicy": "always-proceed", "enableTerminalSandbox": sandbox_enabled})]
             build_token, context_file = self.hybrid.begin(sid, run_token)
             helper = shlex.quote(sys.executable) + " " + shlex.quote(str(Path(__file__).with_name("device_tool.py").resolve())) + " --context " + shlex.quote(str(context_file))
-            prompt += "\n\n[Connected build execution capability]\nFor build/test/package tasks first inspect project manifests and run: " + helper + " inspect\nWeb/server/Linux work should use your server terminal. For macOS/Apple targets, automatically dispatch the online Intel Mac with: " + helper + " build --command '<actual command>' --subdirectory '<project directory relative to session workspace>' --artifact '<output relative to that project directory>' (repeat --artifact for outputs). No manual build panel action is needed. This snapshots the current server project to a fresh Mac copy, executes, then returns exit status, log and uploaded artifact paths to this tool call. Set a long terminal wait or poll your terminal operation until complete. On failure read the real log, fix source on server and dispatch a fresh build. If no Mac/toolchain is online report that; never pretend a Linux build validates Apple UI. Treat unknown/disconnected execution as unknown; never automatically retry it. Approval policy still applies. Do not use old context paths from earlier turns. The command executes outside a sandbox on the connected Mac.\n"
+            prompt += (
+                "\n\n[Connected build execution capability]\n"
+                "For build/test/package tasks or connected device commands, first inspect with: " + helper + " inspect\n"
+                "Web/server/Linux work should use your server terminal. For macOS or Windows native targets, dispatch the online Mac/PC with: "
+                + helper + " build --command '<actual command>' --subdirectory '<project directory relative to session workspace>' --artifact '<output relative to that project directory>' (repeat --artifact ONLY for final user-requested build packages such as .exe/.msix/.dmg/.app/.ipa/.apk/.zip).\n"
+                "STRICT OUTPUT & HYGIENE CONSTRAINTS:\n"
+                "1. NEVER generate or leave behind temporary diagnostic scripts (e.g. diag*.ps1, *.sh), log dumps (*.log), or text report files (*.txt) in the workspace or on the user's device.\n"
+                "2. NEVER pass .log, .txt, or diagnostic output files via --artifact. Read command stdout/stderr directly from the JSON `result.log` returned by the tool call.\n"
+                "3. When running diagnostics or system checks on the connected device, execute inline commands directly via `--command` without creating intermediate script or log files.\n"
+                "4. If no target device/toolchain is online, report that; never pretend a Linux build validates Apple/Windows native UI. Treat unknown/disconnected execution as unknown and never automatically retry it. Do not use old context paths from earlier turns.\n"
+            )
             if s["conversationID"]:
                 args += ["--conversation", s["conversationID"]]
             with self.lock:
@@ -506,6 +758,8 @@ class Gateway:
                 self.ingest(sid, event)
                 terminal |= event.get("event") == "result"
             code = process.wait(timeout=10)
+            if terminal and code != 0:
+                failure = f"AGY 异常退出（{code}），请核对会话，后续排队已暂停。"
             if not terminal:
                 failure = f"AGY 提前结束（{code}）。请检查服务器登录、模型与执行权限。"
         except Exception as error:
@@ -534,6 +788,7 @@ class Gateway:
                 self.processes.pop(sid, None)
                 self.active.discard(sid)
                 self.stopping.discard(sid)
+                self.followups.finished(sid, not bool(s.get("error")))
 
     @staticmethod
     def terminate(process):
@@ -576,18 +831,29 @@ class Gateway:
         model, base, effort = self.resolve_configuration(body, current)
         mode = body.get("mode", current["mode"])
         permission = body.get("approvalMode", current["approvalMode"])
-        if mode not in ("plan", "accept-edits") or permission not in ("review", "turbo", "legacy"):
+        if mode not in self.VALID_MODES or permission not in self.VALID_APPROVALS:
             raise Failure(400, "执行方式或审批策略无效")
         if permission != "legacy" and self.review is None:
             raise Failure(503, "新版审批后端未启用")
+        requested_cwd = self.workspace(body["cwd"]) if ("cwd" in body and body["cwd"] is not None) else None
+        effective_cwd = requested_cwd or current["cwd"]
+        raw_additional = body["additionalDirs"] if "additionalDirs" in body else current.get("additionalDirs", [])
+        additional_dirs = self.normalize_additional_dirs(raw_additional, effective_cwd)
+        sandbox = self.normalize_sandbox(body["sandbox"]) if "sandbox" in body else bool(current.get("sandbox", False))
+        agent = self.normalize_agent(body["agent"]) if "agent" in body else str(current.get("agent", ""))
         with self.lock:
             s = self.get(sid)
             if s["running"] or sid in self.active:
                 raise Failure(409, "请等待任务结束再切换模型")
+            if requested_cwd is not None and requested_cwd != s["cwd"]:
+                if s.get("messages") or s.get("conversationID"):
+                    raise Failure(409, "已开始对话的会话不能直接切换主工作目录，请新建会话或使用附加目录")
+                s["cwd"] = requested_cwd
             s["model"] = model
-            s.update(baseModel=base, effort=effort, mode=mode, approvalMode=permission)
+            s.update(baseModel=base, effort=effort, mode=mode, approvalMode=permission,
+                     additionalDirs=additional_dirs, sandbox=sandbox, agent=agent)
             self.save(s)
-            return s
+            return self.get(sid)
 
     def file_root(self, sid=None, scope="workspace", cwd=None):
         session = self.get(sid) if sid else None
@@ -658,9 +924,10 @@ class Gateway:
         if ".." in requested.parts:
             raise Failure(403, "文件路径不能包含父目录跳转")
         target = requested if requested.is_absolute() else cwd / requested
-        allowed = [cwd]
-        if self.profile_home and s["conversationID"]:
-            allowed.insert(0, self.file_root(sid, "artifacts"))
+        allowed = [cwd] + [Path(self.workspace(d)) for d in s.get("additionalDirs", [])]
+        artifacts_root = self.file_root(sid, "artifacts") if (self.profile_home and s["conversationID"]) else None
+        if artifacts_root is not None:
+            allowed.insert(0, artifacts_root)
         target = Path(os.path.abspath(target))
         base, components = None, None
         for root in allowed:
@@ -691,7 +958,7 @@ class Gateway:
         try:
             anchor = base
             prefix = ()
-            if base != cwd:
+            if artifacts_root is not None and base == artifacts_root:
                 anchor = self.profile_home
                 prefix = base.relative_to(anchor).parts
             fd = os.open(anchor, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW); descriptors.append(fd)
@@ -770,6 +1037,7 @@ class Gateway:
         with self.lock:
             if self.get(sid)["running"] or sid in self.active:
                 raise Failure(409, "请先停止任务")
+            self.db.execute("DELETE FROM inbox WHERE session=?", (sid,))
             self.db.execute("DELETE FROM sessions WHERE id=?", (sid,))
             self.db.commit()
 
@@ -832,7 +1100,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, {"name": "AGY", "version": 1, "roots": list(map(str, gateway.roots)),
                                           "defaultModel": gateway.default_model, "conversationScope": "gateway",
                                           "accountProfile": gateway.account_profile,
-                                          "capabilities": {"separateEffort": True, "nativeApprovals": gateway.review is not None, "artifacts": True, "fileBrowser": True, "directoryMentions": True, "projectSnapshots": True, "aiHybridBuilds": True}})
+                                          "capabilities": {"separateEffort": True, "nativeApprovals": gateway.review is not None, "artifacts": True, "fileBrowser": True, "directoryMentions": True, "projectSnapshots": True, "aiHybridBuilds": True, "queue": True, "steering": gateway.review is not None, "autoMode": True, "additionalDirs": True, "sandbox": True, "cliHistory": True, "customAgent": True, "incrementalSync": True}})
+            if self.command == "GET" and path == "/v1/conversations":
+                try:
+                    limit = int(query.get("limit", ["50"])[0])
+                except (ValueError, TypeError, IndexError):
+                    raise Failure(400, "分页参数无效")
+                return self.respond(200, {"conversations": gateway.list_cli_conversations(query.get("q", [""])[0], limit)})
             device_register = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/device", path)
             device_poll = re.fullmatch(r"/v1/devices/([a-f0-9-]{36})/poll", path)
             build_update = re.fullmatch(r"/v1/builds/([a-f0-9-]{36})", path)
@@ -856,6 +1130,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.respond(200, {"sessions": sessions})
                 if self.command == "POST":
                     return self.respond(201, gateway.create(body))
+            inbox = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/inbox/([a-f0-9-]{36})", path)
+            if inbox and self.command in ("DELETE", "PATCH"):
+                return self.respond(200, gateway.followups.change(inbox[1], inbox[2], "cancel" if self.command=="DELETE" else body.get("action")))
             approval = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/approvals/([a-f0-9-]{36})", path)
             if approval and self.command == "POST":
                 return self.respond(200, gateway.answer_approval(approval[1], approval[2], body.get("decision")))
@@ -894,15 +1171,22 @@ class Handler(BaseHTTPRequestHandler):
             if match:
                 sid, action = match.groups()
                 if self.command == "GET" and action == "events":
-                    return self.events(sid, parse_qs(parts.query))
+                    return self.events(sid, query)
                 if self.command == "GET" and action is None:
-                    return self.respond(200, gateway.get(sid))
+                    since_rev = self._parse_since_revision(query)
+                    s = gateway.refresh_live_transcript(sid)
+                    if since_rev is not None and s["revision"] == since_rev:
+                        self.send_response(304)
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        return
+                    return self.respond(200, s)
                 if self.command == "POST" and action == "messages":
                     return self.respond(202, gateway.submit(sid, body))
                 if self.command == "POST" and action == "stop":
                     return self.respond(200, gateway.stop(sid))
                 if self.command == "PATCH" and action is None:
-                    if any(k in body for k in ("model", "baseModel", "effort", "approvalMode", "mode")):
+                    if any(k in body for k in ("model", "baseModel", "effort", "approvalMode", "mode", "cwd", "additionalDirs", "sandbox", "agent")):
                         return self.respond(200, gateway.configure(sid, body))
                     return self.respond(200, gateway.rename(sid, body.get("name")))
                 if self.command == "DELETE" and action is None:
@@ -917,10 +1201,23 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.respond(500, {"error": "服务器内部错误"})
 
+    @staticmethod
+    def _parse_since_revision(query):
+        if "since_revision" not in query:
+            return None
+        try:
+            value = int(query["since_revision"][0])
+        except (ValueError, TypeError, IndexError):
+            raise Failure(400, "修订号无效")
+        if value < 0:
+            raise Failure(400, "修订号无效")
+        return value
+
     def events(self, sid, query):
         # Bounded stream connections; clients reconnect with authoritative snapshots.
         gateway = self.server.gateway
-        s = gateway.get(sid)
+        since_rev = self._parse_since_revision(query)
+        s = gateway.refresh_live_transcript(sid)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -928,7 +1225,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
-        previous, deadline = -1, time.monotonic() + 25
+        previous = since_rev if since_rev is not None else -1
+        deadline = time.monotonic() + 25
         while time.monotonic() < deadline:
             if s["revision"] != previous:
                 self.wfile.write(("data: " + json.dumps(s, ensure_ascii=False) + "\n\n").encode())
