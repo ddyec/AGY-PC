@@ -52,7 +52,8 @@ internal sealed class MainWindow : Window {
         permission = new() { Header = "审批策略", HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(8) },
         mode = new() { Header = "执行方式", HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(8) },
         theme = new() { Header = "界面主题", HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(8) },
-        presentation = new() { Header = "输出展示方式", HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(8) };
+        presentation = new() { Header = "输出展示方式", HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(8) },
+        sendShortcut = new() { Header = "发送快捷键", HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(8) };
     private readonly TextBox customWorkspaceBox = new() { Header = "服务器工作区目录路径", PlaceholderText = "/home/ubuntu/project", CornerRadius = new CornerRadius(8) };
     private readonly TextBox address = new() { Header = "服务器地址", Text = "https://agy.yectech.uk", PlaceholderText = "https://你的服务器", CornerRadius = new CornerRadius(8) };
     private readonly PasswordBox token = new() { Header = "连接密钥", PasswordRevealMode = PasswordRevealMode.Peek, CornerRadius = new CornerRadius(8) };
@@ -65,7 +66,7 @@ internal sealed class MainWindow : Window {
     private readonly StackPanel customSkillsHost = new() { Spacing = 8 }, workspaceSkillsHost = new() { Spacing = 8 };
     private AgySkillItem[] discoveredSkills = [];
     private readonly bool uiCheck;
-    private bool busy, rendering, following = true, mentionOpen, loadingSession, pendingMessageRender;
+    private bool busy, rendering, following = true, mentionOpen, loadingSession, pendingMessageRender, imeComposing;
     private int sessionLoadEpoch;
     private DateTimeOffset lastMessageRenderAt;
     private Session[] currentHistoryItems = [];
@@ -195,6 +196,10 @@ internal sealed class MainWindow : Window {
                 e.Handled = true;
             }
         };
+        composer.TextCompositionStarted += (_, e) => imeComposing = e.Length > 0;
+        composer.TextCompositionChanged += (_, e) => imeComposing = e.Length > 0;
+        composer.TextCompositionEnded += (_, _) => imeComposing = false;
+        composer.LostFocus += (_, _) => imeComposing = false;
         composer.PreviewKeyDown += (_, e) => {
             if (e.Key == VirtualKey.V) {
                 var ctrlDown = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
@@ -204,21 +209,36 @@ internal sealed class MainWindow : Window {
                     return;
                 }
             }
-        };
-        composer.KeyDown += (_, e) => {
-            if (e.Key != VirtualKey.Enter) return;
-            var ctrl = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-            if (!ctrl) return;
-            var shift = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-            e.Handled = true;
-            if (work.Selected?.Running == true) {
-                if (shift && steerBtn.IsEnabled) {
-                    Run(async () => { FlushDraft(); following = true; await work.SteerNowAsync(); });
-                } else if (queueBtn.IsEnabled) {
-                    Run(async () => { FlushDraft(); following = true; await work.EnqueueAsync(); });
+            if (e.Key == VirtualKey.Enter && e.OriginalKey != (VirtualKey)229) {
+                var ctrl = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+                var shift = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+                var alt = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+                if (ComposerShortcuts.ShouldSuppressEditorNewline(work.SendShortcut, ctrl, shift, alt, imeComposing)) {
+                    e.Handled = true;
                 }
-            } else if (send.IsEnabled) {
-                Run(async () => { FlushDraft(); following = true; await work.SendAsync(); });
+                UpdateSendState();
+                var action = ComposerShortcuts.ResolveEnterAction(
+                    work.SendShortcut,
+                    ctrl,
+                    shift,
+                    alt,
+                    imeComposing,
+                    e.KeyStatus.WasKeyDown,
+                    work.Selected?.Running == true,
+                    send.IsEnabled,
+                    queueBtn.IsEnabled,
+                    steerBtn.IsEnabled);
+                switch (action) {
+                    case ComposerKeyAction.Send:
+                        Run(async () => { FlushDraft(); following = true; await work.SendAsync(); });
+                        break;
+                    case ComposerKeyAction.Enqueue:
+                        Run(async () => { FlushDraft(); following = true; await work.EnqueueAsync(); });
+                        break;
+                    case ComposerKeyAction.Steer:
+                        Run(async () => { FlushDraft(); following = true; await work.SteerNowAsync(); });
+                        break;
+                }
             }
         };
         composer.AllowDrop = true;
@@ -282,6 +302,13 @@ internal sealed class MainWindow : Window {
                 work.SetPresentation(chosen);
                 signature = "";
                 Render();
+            } catch (Exception e) { Error(e); }
+        };
+        sendShortcut.SelectionChanged += (_, _) => {
+            if (rendering) return;
+            try {
+                work.SetSendShortcut((sendShortcut.SelectedItem as Choice)?.Id ?? "enter");
+                UpdateSendState();
             } catch (Exception e) { Error(e); }
         };
 
@@ -713,12 +740,15 @@ internal sealed class MainWindow : Window {
         permission.Items.Add(new Choice("turbo", "Turbo · 自动执行"));
         mode.Items.Add(new Choice("plan", "先做计划"));
         mode.Items.Add(new Choice("accept-edits", "直接实施"));
+        mode.Items.Add(new Choice("auto", "Auto · 智能自主执行"));
         theme.Items.Add(new Choice("Default", "跟随 Windows"));
         theme.Items.Add(new Choice("Light", "浅色"));
         theme.Items.Add(new Choice("Dark", "深色"));
         presentation.Items.Add(new Choice("步骤摘要", "思考摘要 · 直接展示思考过程，自动折叠工具调用"));
         presentation.Items.Add(new Choice("结论优先", "结论优先 · 直接展示结论，折叠思考与工具"));
         presentation.Items.Add(new Choice("原版", "原版 · 展示全部思考、工具与结论"));
+        sendShortcut.Items.Add(new Choice("enter", "Enter 发送 · Shift+Enter 换行（Ctrl+Enter 亦可发送）"));
+        sendShortcut.Items.Add(new Choice("ctrl-enter", "Ctrl+Enter 发送 · Enter 换行"));
 
         var taskButtons = Ui.Inline(save, Ui.Action("刷新可用模型", Symbol.Refresh, () => Run(work.RefreshModelsAsync)));
         var tasks = Ui.Stack(
@@ -741,8 +771,9 @@ internal sealed class MainWindow : Window {
         project.Spacing = 12;
 
         var appearance = Ui.Stack(
-            Ui.Title("界面外观与输出展示方式", 16),
+            Ui.Title("界面外观与输入交互", 16),
             Ui.Pair(theme, presentation),
+            sendShortcut,
             Ui.Action("打开技能与扩展（Skills / 斜杠指令）", Symbol.Setting, () => shell.Navigate("skills")));
         appearance.Spacing = 12;
 
@@ -793,6 +824,7 @@ internal sealed class MainWindow : Window {
             await work.ConfigureAsync(candidate);
             Render();
         } catch (Exception error) {
+            Render();
             Error(error);
         }
     }
@@ -893,6 +925,10 @@ internal sealed class MainWindow : Window {
         var hasInput = !string.IsNullOrWhiteSpace(composer.Text) || work.Draft.References.Length > 0;
         var isRunning = work.Selected?.Running == true;
         var canAct = work.Connected && !busy && work.Pending is null;
+        var ctrlOnly = work.SendShortcut == "ctrl-enter";
+        ToolTipService.SetToolTip(send, ctrlOnly ? "发送消息（Ctrl+Enter，可在设置切换为 Enter 发送）" : "发送消息（Enter 或 Ctrl+Enter，Shift+Enter 换行）");
+        ToolTipService.SetToolTip(queueBtn, ctrlOnly ? "当前回复完成后自动按顺序发送（Ctrl+Enter）" : "当前回复完成后自动按顺序发送（运行中按 Enter 或 Ctrl+Enter）");
+        ToolTipService.SetToolTip(steerBtn, work.Status?.Capabilities.Steering == true ? "不中断当前工具执行，在下一步模型调用时无损注入引导（Ctrl+Shift+Enter）" : "打断当前运行并立即发送引导（Ctrl+Shift+Enter）");
         if (isRunning) {
             send.Visibility = Visibility.Collapsed;
             queueBtn.Visibility = Visibility.Visible;
@@ -901,7 +937,7 @@ internal sealed class MainWindow : Window {
             steerBtn.IsEnabled = canAct && (hasInput || work.Queue.Count > 0);
             stop.Visibility = Visibility.Visible;
             stop.IsEnabled = !busy;
-            composer.PlaceholderText = "任务运行中，可输入后续排队或立即引导指令…";
+            composer.PlaceholderText = ctrlOnly ? "任务运行中，按 Ctrl+Enter 排队跟进，Ctrl+Shift+Enter 立即引导…" : "任务运行中，按 Enter 排队跟进，Shift+Enter 换行，Ctrl+Shift+Enter 立即引导…";
         } else {
             send.Visibility = Visibility.Visible;
             send.IsEnabled = canAct && (hasInput || work.Queue.Count > 0);
@@ -909,7 +945,7 @@ internal sealed class MainWindow : Window {
             queueBtn.IsEnabled = canAct && hasInput;
             steerBtn.Visibility = Visibility.Collapsed;
             stop.Visibility = Visibility.Collapsed;
-            composer.PlaceholderText = "输入消息，或点「@ 引用」与「/ 技能与指令」…";
+            composer.PlaceholderText = ctrlOnly ? "输入消息（Ctrl+Enter 发送，Enter 换行），支持 @ 引用与 Ctrl+V 粘贴截图…" : "输入消息（Enter 或 Ctrl+Enter 发送，Shift+Enter 换行），支持 @ 引用与 Ctrl+V 粘贴截图…";
         }
     }
 
@@ -981,8 +1017,9 @@ internal sealed class MainWindow : Window {
             row.Children.Add(preview);
 
             var itemId = item.Id;
+            var steerTip = work.Status?.Capabilities.Steering == true ? "不中断当前工具执行，在下一步模型调用时无损注入此条引导" : "打断当前运行并立即发送此条消息";
             var itemActions = Ui.Inline(
-                Ui.ToolbarButton("立即引导", Symbol.Forward, "打断当前运行并立即发送此条消息", () => Run(() => work.SteerNowAsync(itemId))),
+                Ui.ToolbarButton("立即引导", Symbol.Forward, steerTip, () => Run(() => work.SteerNowAsync(itemId))),
                 Ui.ToolbarButton("编辑", Symbol.Edit, "放回输入框编辑", () => Run(() => { work.EditQueued(itemId); return Task.CompletedTask; })),
                 Ui.ToolbarButton("移除", Symbol.Cancel, "取消排队此条消息", () => Run(() => { work.RemoveQueued(itemId); return Task.CompletedTask; })));
             itemActions.Spacing = 4;
@@ -1048,6 +1085,7 @@ internal sealed class MainWindow : Window {
             model.IsEnabled = effort.IsEnabled = permission.IsEnabled = mode.IsEnabled = customWorkspaceBox.IsEnabled = save.IsEnabled;
             theme.SelectedItem = theme.Items.Cast<Choice>().FirstOrDefault(x => x.Id == work.Theme);
             presentation.SelectedItem = presentation.Items.Cast<Choice>().FirstOrDefault(x => x.Id == work.Presentation);
+            sendShortcut.SelectedItem = sendShortcut.Items.Cast<Choice>().FirstOrDefault(x => x.Id == work.SendShortcut);
             ApplyTheme();
 
             if (composer.Text != work.Draft.Text) composer.Text = work.Draft.Text;
@@ -1326,6 +1364,10 @@ internal sealed class MainWindow : Window {
             var thinkHeader = Ui.SectionLabel("💡 " + item.Title);
             return Ui.Surface(Ui.Stack(thinkHeader, item.ContentFactory()), "LayerFillColorAltBrush", new Thickness(12, 10, 12, 10), 10);
         }
+        if (item.Kind == "guidance") {
+            var guidanceHeader = Ui.SectionLabel("🧭 " + item.Title);
+            return Ui.Surface(Ui.Stack(guidanceHeader, item.ContentFactory()), "LayerFillColorAltBrush", new Thickness(12, 10, 12, 10), 10);
+        }
         if (item.Kind == "step") {
             return Ui.Surface(item.ContentFactory(), "LayerFillColorAltBrush", new Thickness(12, 10, 12, 10), 10);
         }
@@ -1387,6 +1429,13 @@ internal sealed class MainWindow : Window {
                     var title = DescribeTool(tool);
                     var capturedTool = tool;
                     processItems.Add((order, "tool", title, "", () => RenderToolDetails(capturedTool)));
+                }
+                foreach (var g in message.Guidance ?? []) {
+                    var cleanGuidance = FileRules.CleanText(g.Text);
+                    if (cleanGuidance.Length > 0) {
+                        var summary = SummarizeLine(cleanGuidance, "补充引导");
+                        processItems.Add((g.Index * 2 + 1, "guidance", "运行中引导 · " + summary, cleanGuidance, () => MessageText(cleanGuidance)));
+                    }
                 }
                 processItems.Sort((a, b) => a.Order.CompareTo(b.Order));
             }

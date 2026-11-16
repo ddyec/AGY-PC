@@ -35,6 +35,7 @@ public sealed class Workspace(IStateStore store) : IDisposable {
     public string? Notice { get; private set; }
     public string Presentation => profile.Presentation;
     public string Theme => profile.Theme;
+    public string SendShortcut => ComposerShortcuts.Normalize(profile.SendShortcut);
     public bool AiBuildsEnabled => profile.AiBuildsEnabled;
     public string HybridStatus { get; private set; } = "连接后自动就绪（Windows PC）";
     public string[] HybridTools => detectedTools;
@@ -53,6 +54,7 @@ public sealed class Workspace(IStateStore store) : IDisposable {
     }
     public void SetTheme(string theme) { if(theme is not ("Default" or "Light" or "Dark"))return;profile.Theme=theme;Save(); }
     public void SetPresentation(string value) { if (value is not ("原版" or "步骤摘要" or "结论优先")) return; profile.Presentation=value; Save(); }
+    public void SetSendShortcut(string value) { profile.SendShortcut = ComposerShortcuts.Normalize(value); Save(); Publish(); }
     public void SaveCustomSkill(string name, string description, string triggerText, string? filePath = null) {
         var cleanName = name.Trim();
         var cleanDesc = string.IsNullOrWhiteSpace(description) ? "用户自定义技能 / 指令" : description.Trim();
@@ -235,6 +237,9 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         if (Status is null) throw new InvalidOperationException("请先连接。");
         var normalizedWorkspace = NormalizeWorkspacePath(next.Workspace);
         next = (next with { Workspace = normalizedWorkspace }).Validate(Families, Status.Roots, Status.DefaultModel);
+        if (next.Mode == "auto" && Status.Capabilities.AutoMode != true) {
+            throw new InvalidOperationException("当前连接的网关版本尚未切换到 1.6.0，暂不支持 Auto 执行模式；请先选「先做计划」或「直接实施」，或在空闲时切换服务器网关。");
+        }
 
         // Always persist user preference immediately so model & strategy choices are remembered across sessions and restarts.
         profile.Settings = next;
@@ -271,6 +276,9 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         if (Pending is not null) throw new InvalidOperationException("请先核对待确认发送。");
         await VerifyProfileAsync();
         if (Settings.ApprovalMode == "legacy") throw new InvalidOperationException("请先选择审批策略。");
+        if (Settings.Mode == "auto" && Status?.Capabilities.AutoMode != true) {
+            throw new InvalidOperationException("当前连接的网关版本尚未切换到 1.6.0，暂不支持 Auto 执行模式；请先选「先做计划」或「直接实施」，或在空闲时切换服务器网关。");
+        }
         var draft = Draft;
         var queued = profile.Queues.GetValueOrDefault("new");
         Selected = await Api.JsonAsync<Session>("sessions",HttpMethod.Post,ConfigBody(Settings));
@@ -396,6 +404,30 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         try {
             await VerifyProfileAsync();
             var sid = await EnsureSessionAsync();
+            var effectiveApproval = Selected?.ApprovalMode ?? Settings.ApprovalMode;
+            var canHookSteer = Selected?.Running == true && Status?.Capabilities.Steering == true && effectiveApproval is "review" or "turbo";
+            if (canHookSteer) {
+                ConnectionLabel = "已递交运行中引导（下一步模型调用生效）…";
+                Publish();
+                var snapshot = await Api.JsonAsync<Session>(
+                    $"sessions/{GatewayClient.Id(sid)}/messages",
+                    HttpMethod.Post,
+                    new {
+                        text,
+                        requestID = requestId,
+                        attachments = Array.Empty<string>(),
+                        references = references.Select(r => r.Path).ToArray(),
+                        delivery = "steer"
+                    });
+                UpsertSession(snapshot);
+                Reconcile(snapshot);
+                EnsureHybridWorker(snapshot.Id);
+                if (Selected?.Id == snapshot.Id) { Selected = snapshot; StartWatch(); }
+                Publish();
+                if (factory is not null) await ReloadAsync();
+                else _ = ReloadAsync();
+                return;
+            }
             watch?.Cancel();
             if (Selected?.Running == true) {
                 ConnectionLabel = "正在打断并立即引导…";
@@ -633,31 +665,26 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             var arch = System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x86_64";
             while (!ct.IsCancellationRequested) {
                 try {
-                    string[] targetSids;
-                    lock (hybridSessions) targetSids = [..hybridSessions];
-                    foreach (var sid in targetSids) {
-                        try {
-                            var ack = await api.JsonAsync<DeviceAck>($"sessions/{GatewayClient.Id(sid)}/device", HttpMethod.Post,
-                                new { deviceID = deviceId, platform = "windows", architecture = arch, tools = detectedTools }, ct: ct);
-                            if (ack.AccountProfile != expectedProfile) { StopHybridWorker(); Publish(); return; }
-                        } catch {
-                            lock (hybridSessions) hybridSessions.Remove(sid);
-                        }
-                    }
                     var pollBody = new { deviceID = deviceId, platform = "windows", architecture = arch, tools = detectedTools };
                     var dispatch = await api.JsonAsync<BuildDispatch>($"devices/{deviceId}/poll", HttpMethod.Post, pollBody, ct: ct);
                     if (dispatch.AccountProfile != expectedProfile) { StopHybridWorker(); Publish(); return; }
                     if (dispatch.Job is { } job && !string.IsNullOrEmpty(dispatch.Lease)) {
                         await ExecuteHybridJobAsync(api, job, dispatch.Lease, expectedProfile, ct);
                     } else {
-                        HybridStatus = $"AI 自动构建已就绪 · Windows ({arch})";
-                        Publish();
+                        var readyStatus = $"AI 自动构建已就绪 · Windows ({arch})";
+                        if (HybridStatus != readyStatus) {
+                            HybridStatus = readyStatus;
+                            Publish();
+                        }
                     }
                 } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
                     return;
                 } catch (Exception ex) {
-                    HybridStatus = "AI 构建轮询等待重连：" + ex.Message;
-                    Publish();
+                    var errStatus = "AI 构建轮询等待重连：" + ex.Message;
+                    if (HybridStatus != errStatus) {
+                        HybridStatus = errStatus;
+                        Publish();
+                    }
                 }
                 await Task.Delay(1500, ct);
             }
@@ -670,14 +697,22 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         using var pulseCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var leaseLost = false;
         var pulseTask = Task.Run(async () => {
+            int consecutiveErrors = 0;
             while (!pulseCts.Token.IsCancellationRequested) {
                 try {
                     var ack = await api.JsonAsync<DeviceAck>($"builds/{GatewayClient.Id(job.Id)}", HttpMethod.Post, new { lease }, ct: pulseCts.Token);
                     if (ack.AccountProfile != expectedProfile) { leaseLost = true; pulseCts.Cancel(); return; }
-                } catch {
+                    consecutiveErrors = 0;
+                } catch (GatewayException gex) when (gex.Status == 409) {
                     leaseLost = true;
                     pulseCts.Cancel();
                     return;
+                } catch {
+                    if (++consecutiveErrors >= 4) {
+                        leaseLost = true;
+                        pulseCts.Cancel();
+                        return;
+                    }
                 }
                 try { await Task.Delay(2000, pulseCts.Token); } catch (OperationCanceledException) { return; }
             }
@@ -711,13 +746,6 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             var savedLocal = new List<string>();
             var artifactErrors = new List<string>();
 
-            var logFile = Path.Combine(Path.GetTempPath(), $"build-{job.Id}.log");
-            try {
-                await File.WriteAllTextAsync(logFile, buildResult.Log, pulseCts.Token);
-                var uploadedLog = await api.UploadAsync(job.SessionID, logFile, pulseCts.Token);
-                attachments.Add(uploadedLog.Id);
-            } catch { } finally { if (File.Exists(logFile)) File.Delete(logFile); }
-
             foreach (var rel in job.Artifacts ?? []) {
                 try {
                     var fullPath = HybridBuild.ConfinedPath(rel, workDir);
@@ -730,6 +758,8 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                         var att = await api.UploadAsync(job.SessionID, destZip, pulseCts.Token);
                         attachments.Add(att.Id);
                     } else if (File.Exists(fullPath)) {
+                        var ext = Path.GetExtension(fullPath).ToLowerInvariant();
+                        if (ext is ".log" or ".txt") continue;
                         var destFile = Path.Combine(downloadsDir, Path.GetFileName(fullPath));
                         File.Copy(fullPath, destFile, true);
                         savedLocal.Add(destFile);
@@ -744,7 +774,7 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             }
 
             if (savedLocal.Count > 0) HybridOutputs = [..savedLocal];
-            var tailLog = buildResult.Log.Length > 12000 ? buildResult.Log[^12000..] : buildResult.Log;
+            var tailLog = buildResult.Log.Length > 36000 ? buildResult.Log[^36000..] : buildResult.Log;
             var resultPayload = new {
                 exitCode = buildResult.ExitCode,
                 log = tailLog,
@@ -752,6 +782,8 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                 artifactPaths = savedLocal.ToArray(),
                 artifactErrors = artifactErrors.ToArray()
             };
+            pulseCts.Cancel();
+            try { await pulseTask; } catch { }
             await api.JsonAsync<DeviceAck>($"builds/{GatewayClient.Id(job.Id)}", HttpMethod.Post, new { lease, complete = true, result = resultPayload }, ct: ct);
             HybridStatus = savedLocal.Count > 0
                 ? $"AI 本机构建完成（退出码 {buildResult.ExitCode}）· 产物已存至 Downloads\\AGY-Builds"

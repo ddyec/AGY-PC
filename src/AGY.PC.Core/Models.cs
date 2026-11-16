@@ -15,7 +15,7 @@ public sealed record Credentials(string Address, string Token) {
         return new(url.GetLeftPart(UriPartial.Authority), token.Trim());
     }
 }
-public sealed record Capabilities(bool SeparateEffort, bool NativeApprovals, bool Artifacts, bool FileBrowser, bool DirectoryMentions, bool ProjectSnapshots=false, bool AiHybridBuilds=false);
+public sealed record Capabilities(bool SeparateEffort, bool NativeApprovals, bool Artifacts, bool FileBrowser, bool DirectoryMentions, bool ProjectSnapshots = false, bool AiHybridBuilds = false, bool Queue = false, bool Steering = false, bool AutoMode = false, bool AdditionalDirs = false, bool Sandbox = false, bool CliHistory = false, bool IncrementalSync = false);
 public sealed record DeviceAck(string AccountProfile);
 public sealed record BuildJob(string Id, string SessionID, string Command, string Subdirectory, string[] Artifacts, double Deadline);
 public sealed record BuildDispatch(BuildJob? Job, string? Lease, string AccountProfile);
@@ -28,10 +28,12 @@ public sealed record SessionsReply(Session[] Sessions);
 public sealed record Attachment(string Id, string Name, string Mime, long Size, string? Path);
 public sealed record ToolCall(string Id, string Name, string State, JsonElement Parameters, string Output, bool? IsError);
 public sealed record ResponseStep(int Index, string Text, string? Thinking = null);
-public sealed record ChatMessage(string Id, string Role, string Text, Attachment[]? Attachments, ToolCall[]? Tools, ResponseStep[]? Steps);
+public sealed record GuidanceItem(string Id, int Index, string Text);
+public sealed record InboxItem(string Id, string SessionID, string Delivery, string Status, string Text, double CreatedAt, string Error, int AttachmentCount);
+public sealed record ChatMessage(string Id, string Role, string Text, Attachment[]? Attachments, ToolCall[]? Tools, ResponseStep[]? Steps, GuidanceItem[]? Guidance = null);
 public sealed record Approval(string Id, string SessionID, string Tool, JsonElement Parameters, double CreatedAt, double ExpiresAt);
 public sealed record Session(string Id, string Name, string Cwd, string Model, string Mode, double Modified, bool Running,
-    string ConversationID, string Error, int Revision, ChatMessage[]? Messages, string? BaseModel, string? Effort, string? ApprovalMode, Approval[]? Approvals) {
+    string ConversationID, string Error, int Revision, ChatMessage[]? Messages, string? BaseModel, string? Effort, string? ApprovalMode, Approval[]? Approvals, InboxItem[]? Inbox = null) {
     public string DisplayName => FileRules.CleanText(Name) is { Length: > 0 } cleaned ? cleaned : "新会话";
     public override string ToString() => DisplayName;
 }
@@ -89,7 +91,7 @@ public sealed record TaskSettings(string Model, string Effort, string ApprovalMo
             Model = family.Id,
             Effort = family.Efforts.Contains(Effort) ? Effort : family.DefaultEffort,
             ApprovalMode = ApprovalMode is "review" or "turbo" ? ApprovalMode : "review",
-            Mode = Mode is "plan" or "accept-edits" ? Mode : "plan",
+            Mode = Mode is "plan" or "accept-edits" or "auto" ? Mode : "plan",
             Workspace = validWorkspace
         };
     }
@@ -98,6 +100,7 @@ public sealed class ProfileState {
     public TaskSettings? Settings { get; set; }
     public string Presentation { get; set; } = "步骤摘要";
     public string Theme { get; set; } = "Default";
+    public string SendShortcut { get; set; } = "enter";
     public bool AiBuildsEnabled { get; set; } = true;
     public BuildPlan? Build { get; set; }
     public PendingSend? Pending { get; set; }
@@ -153,4 +156,48 @@ public static class FileRules {
         return name.Length > 180 ? name[..180] : name;
     }
     public static string EffortLabel(string value) => value switch { "low" => "低", "medium" => "中", "high" => "高", "xhigh" => "更高", "max" => "最高", "" => "由模型决定", _ => value };
+}
+
+public enum ComposerKeyAction { None, Send, Enqueue, Steer }
+
+public static class ComposerShortcuts {
+    public static string Normalize(string? value) =>
+        string.Equals(value, "ctrl-enter", StringComparison.OrdinalIgnoreCase) ? "ctrl-enter" : "enter";
+
+    public static bool ShouldSuppressEditorNewline(
+        string? sendShortcut,
+        bool ctrl,
+        bool shift,
+        bool alt,
+        bool imeComposing) {
+        if (alt) return false;
+        if (imeComposing && !ctrl) return false;
+        if (ctrl) return true;
+        if (shift) return false;
+        return Normalize(sendShortcut) == "enter";
+    }
+
+    public static ComposerKeyAction ResolveEnterAction(
+        string? sendShortcut,
+        bool ctrl,
+        bool shift,
+        bool alt,
+        bool imeComposing,
+        bool isRepeat,
+        bool isRunning,
+        bool canSend,
+        bool canEnqueue,
+        bool canSteer) {
+        if (alt) return ComposerKeyAction.None;
+        if (imeComposing && !ctrl) return ComposerKeyAction.None;
+        if (ctrl && shift) {
+            return (isRunning && !isRepeat && canSteer) ? ComposerKeyAction.Steer : ComposerKeyAction.None;
+        }
+        if (shift) return ComposerKeyAction.None;
+        var mode = Normalize(sendShortcut);
+        if (!ctrl && mode != "enter") return ComposerKeyAction.None;
+        if (isRepeat) return ComposerKeyAction.None;
+        if (isRunning) return canEnqueue ? ComposerKeyAction.Enqueue : ComposerKeyAction.None;
+        return canSend ? ComposerKeyAction.Send : ComposerKeyAction.None;
+    }
 }

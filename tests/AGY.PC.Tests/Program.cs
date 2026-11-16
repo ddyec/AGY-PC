@@ -270,6 +270,64 @@ static class Program {
             Assert(parsed.Success&&parsed.Addresses.Length==2&&parsed.Addresses[0].ToString()=="162.159.150.47"&&parsed.Ttl==60,"parsed compressed wireformat A records");
             await Task.CompletedTask;
         });
+        Test("Composer Enter and Ctrl+Enter shortcuts route send, newline, IME, queue and steer",()=>{
+            Assert(ComposerShortcuts.ShouldSuppressEditorNewline("enter",false,false,false,false),"enter mode suppresses bare enter newline");
+            Assert(ComposerShortcuts.ResolveEnterAction("enter",false,false,false,false,false,false,true,true,false)==ComposerKeyAction.Send,"enter sends when idle");
+            Assert(ComposerShortcuts.ResolveEnterAction("enter",true,false,false,false,false,false,true,true,false)==ComposerKeyAction.Send,"ctrl+enter also sends in enter mode");
+            Assert(ComposerShortcuts.ResolveEnterAction("enter",false,false,false,false,false,true,false,true,true)==ComposerKeyAction.Enqueue,"enter enqueues while running");
+            Assert(ComposerShortcuts.ResolveEnterAction("enter",true,false,false,false,false,true,false,true,true)==ComposerKeyAction.Enqueue,"ctrl+enter enqueues while running");
+            Assert(!ComposerShortcuts.ShouldSuppressEditorNewline("enter",false,true,false,false),"shift+enter allows newline");
+            Assert(ComposerShortcuts.ResolveEnterAction("enter",false,true,false,false,false,false,true,true,false)==ComposerKeyAction.None,"shift+enter does not send");
+            Assert(!ComposerShortcuts.ShouldSuppressEditorNewline("enter",false,false,false,true),"IME composing bare enter commits composition");
+            Assert(ComposerShortcuts.ResolveEnterAction("enter",false,false,false,true,false,false,true,true,false)==ComposerKeyAction.None,"IME composing does not send");
+            Assert(ComposerShortcuts.ShouldSuppressEditorNewline("enter",false,false,false,false),"repeat key suppresses newline");
+            Assert(ComposerShortcuts.ResolveEnterAction("enter",false,false,false,false,true,false,true,true,false)==ComposerKeyAction.None,"repeat key does not resend");
+            Assert(ComposerShortcuts.ResolveEnterAction("enter",true,true,false,false,false,true,false,true,true)==ComposerKeyAction.Steer,"ctrl+shift+enter steers while running");
+
+            Assert(!ComposerShortcuts.ShouldSuppressEditorNewline("ctrl-enter",false,false,false,false),"ctrl-enter mode allows bare enter newline");
+            Assert(ComposerShortcuts.ResolveEnterAction("ctrl-enter",false,false,false,false,false,false,true,true,false)==ComposerKeyAction.None,"ctrl-enter mode bare enter does not send");
+            Assert(ComposerShortcuts.ShouldSuppressEditorNewline("ctrl-enter",true,false,false,false),"ctrl-enter mode suppresses ctrl+enter newline");
+            Assert(ComposerShortcuts.ResolveEnterAction("ctrl-enter",true,false,false,false,false,false,true,true,false)==ComposerKeyAction.Send,"ctrl-enter sends in ctrl-enter mode");
+            Assert(ComposerShortcuts.ResolveEnterAction("ctrl-enter",true,false,false,false,false,true,false,true,true)==ComposerKeyAction.Enqueue,"ctrl-enter enqueues while running in ctrl-enter mode");
+        });
+        await Test("SendShortcut preference defaults to enter and persists across restarts",async()=>{
+            var store=new MemoryStore();var fake=new Fake();
+            using(var work=new Workspace(store,_=>new(Creds,fake))){
+                await work.ConnectAsync(Creds);
+                Assert(work.SendShortcut=="enter","defaults to enter");
+                work.SetSendShortcut("ctrl-enter");
+                Assert(work.SendShortcut=="ctrl-enter","updated to ctrl-enter");
+            }
+            using(var work=new Workspace(store,_=>new(Creds,fake))){
+                await work.ConnectAsync(Creds);
+                Assert(work.SendShortcut=="ctrl-enter","persisted across restart");
+            }
+        });
+        await Test("Hook-based steering injects delivery=steer without stopping active turn when server advertises steering",async()=>{
+            var store=new MemoryStore();var fake=new Fake{StartRunning=true,EnableSteering=true,RunOnSubmit=true};
+            using var work=new Workspace(store,_=>new(Creds,fake));
+            await work.ConnectAsync(Creds);await work.SelectAsync(Sid);
+            Assert(work.Selected!.Running,"running before hook steer");
+            work.UpdateDraft("不停止工具，下一步按新要求调整");
+            await work.SteerNowAsync();
+            Assert(fake.Stops==0&&fake.Submissions==1&&fake.LastDelivery=="steer"&&work.Pending is null&&work.Draft.Text=="","lossless hook steer dispatched without stop");
+        });
+        await Test("Official auto mode is accepted when server advertises autoMode and guarded on older gateways",async()=>{
+            var store=new MemoryStore();var legacyFake=new Fake{EnableAutoMode=false};
+            using(var work=new Workspace(store,_=>new(Creds,legacyFake))){
+                await work.ConnectAsync(Creds);await work.SelectAsync(Sid);
+                var rejected=false;
+                try{await work.ConfigureAsync(new("gemini","low","review","auto","/work"));}
+                catch(InvalidOperationException){rejected=true;}
+                Assert(rejected&&work.Settings.Mode=="plan","legacy server guards auto mode without corrupting settings");
+            }
+            var newFake=new Fake{EnableAutoMode=true};
+            using(var work=new Workspace(store,_=>new(Creds,newFake))){
+                await work.ConnectAsync(Creds);await work.SelectAsync(Sid);
+                await work.ConfigureAsync(new("gemini","low","turbo","auto","/work"));
+                Assert(work.Settings.Mode=="auto","1.6.0 gateway accepts and persists auto mode");
+            }
+        });
         Console.WriteLine($"{passed} meaningful checks passed.");
     }
     sealed class DnsFake:HttpMessageHandler {
@@ -292,8 +350,8 @@ static class Program {
     }
     sealed class Fake:HttpMessageHandler {
         public static readonly byte[] Binary=[0,255,1,127,0];
-        public int Error,Calls,Submissions,Stops;public string Profile="A";public bool LoseBeforeAdmission,LoseAfterAdmission,OldTurbo,StartRunning,RunOnSubmit;
-        public byte[]? UploadBytes;public string? LastAuthorization,LastBody,LastRequestID;public string[] LastReferences=[];
+        public int Error,Calls,Submissions,Stops;public string Profile="A";public bool LoseBeforeAdmission,LoseAfterAdmission,OldTurbo,StartRunning,RunOnSubmit,EnableSteering,EnableAutoMode;
+        public byte[]? UploadBytes;public string? LastAuthorization,LastBody,LastRequestID,LastDelivery;public string[] LastReferences=[];
         private Session snapshot=new(Sid,"old history","/work","gemini-low","plan",0,false,"","",1,[],"gemini","low","review",[]);
         public void SetRunning(bool running)=>snapshot=snapshot with{Running=running,Revision=snapshot.Revision+1};
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct){
@@ -301,7 +359,7 @@ static class Program {
             Calls++;LastAuthorization=request.Headers.Authorization?.ToString();var path=request.RequestUri!.AbsolutePath;
             if(Error!=0)return new((HttpStatusCode)Error){Content=new StringContent("failure")};
             object value;
-            if(path.EndsWith("/status"))value=new GatewayStatus("AGY",1,["/work"],"gemini-low",Profile,new(true,true,true,true,true));
+            if(path.EndsWith("/status"))value=new GatewayStatus("AGY",1,["/work"],"gemini-low",Profile,new(true,true,true,true,true,false,false,EnableSteering,EnableSteering,EnableAutoMode));
             else if(path.EndsWith("/models"))value=new ModelReply([new("gemini-low","Gemini (Low)")],[new("gemini","Gemini",[new("gemini-low","low"),new("gemini-high","high")],["low","high"],"low")]);
             else if(path.EndsWith("/attachments")){
                 UploadBytes=await request.Content!.ReadAsByteArrayAsync(ct);var name=Uri.UnescapeDataString(request.RequestUri.Query.Split("name=")[1]);value=new Attachment(Guid.NewGuid().ToString(),name,"image/png",UploadBytes.Length,"/work/.agy-uploads/"+Sid+"/file");
@@ -312,11 +370,20 @@ static class Program {
             else if(path.EndsWith("/stop")){Stops++;snapshot=snapshot with{Running=false,Revision=snapshot.Revision+1};value=snapshot;}
             else if(path.EndsWith("/events")){var content=new StringContent("data: "+JsonSerializer.Serialize(snapshot,Wire.Json)+"\n\n",Encoding.UTF8,"text/event-stream");return new(HttpStatusCode.OK){Content=content};}
             else if(path.EndsWith("/messages")){
-                LastBody=await request.Content!.ReadAsStringAsync(ct);using var doc=JsonDocument.Parse(LastBody);LastRequestID=doc.RootElement.GetProperty("requestID").GetString();LastReferences=doc.RootElement.TryGetProperty("references",out var refs)?refs.Deserialize<string[]>()!:[];
+                LastBody=await request.Content!.ReadAsStringAsync(ct);using var doc=JsonDocument.Parse(LastBody);LastRequestID=doc.RootElement.GetProperty("requestID").GetString();LastReferences=doc.RootElement.TryGetProperty("references",out var refs)?refs.Deserialize<string[]>()!:[];LastDelivery=doc.RootElement.TryGetProperty("delivery",out var del)?del.GetString():null;
                 if(LoseBeforeAdmission)throw new HttpRequestException("disconnected before admission");
                 if(snapshot.Messages?.Any(m=>m.Id==LastRequestID)!=true){Submissions++;snapshot=snapshot with{Running=RunOnSubmit,Revision=snapshot.Revision+1,Messages=[new(LastRequestID!,"user",doc.RootElement.GetProperty("text").GetString()??"",[],[],[])]};}
                 if(LoseAfterAdmission){LoseAfterAdmission=false;throw new HttpRequestException("lost response");}value=snapshot;
             }else if(path.EndsWith("/sessions")){value=request.Method==HttpMethod.Post?snapshot:new SessionsReply([snapshot]);}
+            else if(request.Method==HttpMethod.Patch&&path.Contains("/sessions/")){
+                LastBody=await request.Content!.ReadAsStringAsync(ct);using var doc=JsonDocument.Parse(LastBody);
+                snapshot=snapshot with{
+                    Mode=doc.RootElement.TryGetProperty("mode",out var m)&&m.GetString() is{Length:>0} ms?ms:snapshot.Mode,
+                    ApprovalMode=doc.RootElement.TryGetProperty("approvalMode",out var a)&&a.GetString() is{Length:>0} ap?ap:snapshot.ApprovalMode,
+                    Revision=snapshot.Revision+1
+                };
+                value=snapshot;
+            }
             else value=OldTurbo?snapshot with{ApprovalMode="turbo",Mode="accept-edits"}:snapshot;
             return new(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(value,Wire.Json),Encoding.UTF8,"application/json")};
         }

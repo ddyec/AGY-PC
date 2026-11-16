@@ -114,10 +114,32 @@ internal sealed class BuildPane {
             aiStatusText.Text = work.HybridStatus;
             if (work.HybridTools.Length > 0) aiToolsText.Text = "已探测本机工具链：" + string.Join(" · ", work.HybridTools);
         });
-        work.HybridLogLine += line => window.DispatcherQueue.TryEnqueue(() => {
-            if (log.Text.Length > 100000) log.Text = log.Text[^60000..];
-            log.Text += line + "\n";
-        });
+        var pendingLines = new System.Text.StringBuilder();
+        var logFlushPending = false;
+        var logGate = new object();
+        work.HybridLogLine += line => {
+            var shouldSchedule = false;
+            lock (logGate) {
+                pendingLines.AppendLine(line);
+                if (!logFlushPending) {
+                    logFlushPending = true;
+                    shouldSchedule = true;
+                }
+            }
+            if (shouldSchedule) {
+                _ = Task.Delay(120).ContinueWith(_ => window.DispatcherQueue.TryEnqueue(() => {
+                    string batch;
+                    lock (logGate) {
+                        batch = pendingLines.ToString();
+                        pendingLines.Clear();
+                        logFlushPending = false;
+                    }
+                    if (batch.Length == 0) return;
+                    var combined = log.Text + batch;
+                    log.Text = combined.Length > 100000 ? combined[^60000..] : combined;
+                }));
+            }
+        };
 
         var aiAutoSection = Ui.Stack(
             Ui.Title("AI 自动混合构建（Windows 本机工作节点）", 16),

@@ -9,3 +9,6 @@ state.bin
 
 __pycache__/
 *.pyc
+
+.agy-uploads/
+*.zip

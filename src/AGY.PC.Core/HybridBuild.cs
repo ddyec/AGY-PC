@@ -14,7 +14,10 @@ public static class HybridBuild {
         if(!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException("Windows / WSL 构建应在 Windows 设备执行。");
         if(string.IsNullOrWhiteSpace(plan.Command))throw new InvalidOperationException("请填写构建命令。");
         if(plan.Command.Length>32768)throw new InvalidOperationException("构建命令过长。");
-        var process=new ProcessStartInfo { UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true };
+        var process=new ProcessStartInfo { UseShellExecute=false,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true };
+        process.Environment["MSBUILDDISABLENODEREUSE"]="1";
+        process.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"]="1";
+        process.Environment["DOTNET_NOLOGO"]="1";
         if(plan.Target==BuildTarget.Windows) {
             if(!System.IO.Directory.Exists(plan.Directory))throw new DirectoryNotFoundException("本地项目目录不存在，请先同步或选择本地副本。");
             process.WorkingDirectory=Path.GetFullPath(plan.Directory);
@@ -38,12 +41,15 @@ public static class HybridBuild {
         var marker=plan.Target==BuildTarget.WslLinuxX64?"/tmp/agy-pc-build-"+Guid.NewGuid().ToString("N")+".pid":null;
         var info=Prepare(plan,marker);using var process=new Process{StartInfo=info};var started=DateTimeOffset.Now;
         ct.ThrowIfCancellationRequested();if(!process.Start())throw new IOException("无法启动构建进程。");
+        try{process.StandardInput.Close();}catch{}
         var canceled=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var registration=ct.Register(()=>canceled.TrySetResult());
         var log=new System.Text.StringBuilder();var gate=new object();
         async Task Read(StreamReader source){while(await source.ReadLineAsync() is {} line){lock(gate){if(log.Length<8*1024*1024)log.AppendLine(line);}output(line);}}
-        var completed=Task.WhenAll(Read(process.StandardOutput),Read(process.StandardError),process.WaitForExitAsync());
-        if(await Task.WhenAny(completed,canceled.Task)==canceled.Task){
+        var stdoutTask=Read(process.StandardOutput);
+        var stderrTask=Read(process.StandardError);
+        var exitTask=process.WaitForExitAsync();
+        if(await Task.WhenAny(exitTask,canceled.Task)==canceled.Task){
             if(marker is not null){
                 try{
                     var stop=new ProcessStartInfo("wsl.exe"){UseShellExecute=false,CreateNoWindow=true};
@@ -53,10 +59,13 @@ public static class HybridBuild {
                 }catch(Exception error) when(error is IOException or System.ComponentModel.Win32Exception or TimeoutException){output("停止 WSL 进程组时遇到问题："+error.Message);}
             }
             try{if(!process.HasExited)process.Kill(true);}catch(InvalidOperationException){}
-            try{await completed.WaitAsync(TimeSpan.FromSeconds(5));}catch(TimeoutException){}
+            try{await Task.WhenAll(stdoutTask,stderrTask,exitTask).WaitAsync(TimeSpan.FromSeconds(3));}catch(TimeoutException){}
             ct.ThrowIfCancellationRequested();
         }
-        await completed;return new(process.ExitCode,log.ToString(),started,DateTimeOffset.Now);
+        await exitTask;
+        // Do not block indefinitely if a spawned child process on Windows inherited stdout/stderr pipe handles.
+        await Task.WhenAny(Task.WhenAll(stdoutTask,stderrTask),Task.Delay(TimeSpan.FromSeconds(2)));
+        return new(process.ExitCode,log.ToString(),started,DateTimeOffset.Now);
     }
     public static void ExtractSnapshot(string archive,string destination) {
         if(System.IO.Directory.Exists(destination)&&System.IO.Directory.EnumerateFileSystemEntries(destination).Any())throw new InvalidOperationException("请使用空目录同步，避免覆盖本机改动。");
