@@ -240,7 +240,7 @@ static class Program {
             using(var work=new Workspace(store,_=>new(Creds,fake))){
                 work.SetNetwork(new(true,"Custom",true,"https://edge.1molchuan.top/linuxdo","http://127.0.0.1:7890"));
                 await work.ConnectAsync(Creds);
-                Assert(work.Presentation=="步骤摘要"&&FileRules.PresentationLabel(work.Presentation)=="思考摘要 · 自动折叠工具","default presentation is thinking summary with auto-collapsed tools");
+                Assert(work.Presentation=="步骤摘要"&&FileRules.PresentationLabel(work.Presentation)=="思考与执行","default presentation is interleaved thinking and execution");
                 await work.ConfigureAsync(new("gemini","high","turbo","accept-edits","subproject/app"));
                 Assert(work.Settings.Model=="gemini"&&work.Settings.Effort=="high"&&work.Settings.Workspace=="/work/subproject/app","catalog model and relative workspace normalized");
                 work.SaveCustomSkill("/review-ui","UI 审查技能","请审查当前 UI 设计：",".agents/skills/ui/SKILL.md");
@@ -327,6 +327,40 @@ static class Program {
                 await work.ConfigureAsync(new("gemini","low","turbo","auto","/work"));
                 Assert(work.Settings.Mode=="auto","1.6.0 gateway accepts and persists auto mode");
             }
+        });
+        Test("TimelinePresentation interleaves thinking and consecutive tool groups in chronological order",()=>{
+            var msg=new ChatMessage(
+                "m1",
+                "assistant",
+                "最终结论",
+                null,
+                [
+                    new("1","read_file","DONE",JsonSerializer.SerializeToElement(new{Path="/work/scratch/output.txt",StartLine=58,EndLine=120}),"ok",false),
+                    new("2","edit_file","DONE",JsonSerializer.SerializeToElement(new{Path="/work/scratch/generate_coord_svgs.py"}),"ok",false),
+                    new("4","run_command","DONE",JsonSerializer.SerializeToElement(new{CommandLine="python3 validate.py"}),"ok",false),
+                    new("5","read_file","ACTIVE",JsonSerializer.SerializeToElement(new{Path="/work/validation/svg_report.json",StartLine=1,EndLine=300}),"",false)
+                ],
+                [
+                    new(0,"","First thinking block"),
+                    new(3,"","Second thinking block"),
+                    new(6,"最终结论",null)
+                ],
+                null,
+                "最终结论");
+            var turn=TimelinePresentation.Build(msg,isRunning:false);
+            Assert(turn.FinalAnswer=="最终结论","final answer extracted");
+            Assert(turn.Sections.Length==4,"interleaved 4 sections: thinking, tools, thinking, tools");
+            Assert(turn.Sections[0].Kind==TimelineSectionKind.Thinking&&turn.Sections[0].Text=="First thinking block","section 0 thinking");
+            Assert(turn.Sections[1].Kind==TimelineSectionKind.ToolGroup&&turn.Sections[1].Tools.Length==2,"section 1 tool group");
+            Assert(turn.Sections[2].Kind==TimelineSectionKind.Thinking&&turn.Sections[2].Text=="Second thinking block","section 2 thinking");
+            Assert(turn.Sections[3].Kind==TimelineSectionKind.ToolGroup&&turn.Sections[3].Tools.Length==2,"section 3 tool group");
+            var brief=TimelinePresentation.DescribeTool(turn.Sections[1].Tools[0]);
+            Assert(brief.Action=="读取"&&brief.Detail=="scratch/output.txt #L58-120"&&!brief.Active,"tool brief with line range");
+            var activeBrief=TimelinePresentation.DescribeTool(turn.Sections[3].Tools[1]);
+            Assert(activeBrief.Active&&activeBrief.Detail=="validation/svg_report.json #L1-300","active tool brief");
+            var settled=TimelinePresentation.SummarizeSettled(turn.Sections);
+            Assert(settled.Title.Contains("修改 1 个文件")&&settled.Title.Contains("读取 2 个文件")&&settled.Title.Contains("执行 1 条命令")&&settled.Title.Contains("2 段思考"),"settled summary counts edits/reads/commands/thinking");
+            Assert(settled.Detail.Contains("scratch/generate_coord_svgs.py"),"settled summary lists modified files");
         });
         Console.WriteLine($"{passed} meaningful checks passed.");
     }

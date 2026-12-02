@@ -98,12 +98,12 @@ public static class NetworkTransport {
         dnsTransport.ConnectCallback = async (context,ct) => {
             var destination = context.InitialRequestMessage.RequestUri!;
             if (useProxy && UsesProxy(destination,effectiveProxy))
-                return await OpenSystemAsync(context.DnsEndPoint,ct);
+                return await OpenSystemAsync(context.DnsEndPoint,ct).ConfigureAwait(false);
             if (NetworkSettings.KnownBootstrapForHost(context.DnsEndPoint.Host) is { } knownIps)
-                return await OpenAsync(knownIps, context.DnsEndPoint.Port, ct);
+                return await OpenAsync(knownIps, context.DnsEndPoint.Port, ct).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(settings.CustomUrl) && context.DnsEndPoint.Host.Equals(settings.Endpoint.Host,StringComparison.OrdinalIgnoreCase))
-                return await OpenAsync([settings.Bootstrap],context.DnsEndPoint.Port,ct);
-            return await OpenSystemAsync(context.DnsEndPoint,ct);
+                return await OpenAsync([settings.Bootstrap],context.DnsEndPoint.Port,ct).ConfigureAwait(false);
+            return await OpenSystemAsync(context.DnsEndPoint,ct).ConfigureAwait(false);
         };
         var resolver = new DohResolver(settings.Endpoint,dnsHandler ?? dnsTransport);
         if(dnsHandler is not null)dnsTransport.Dispose();
@@ -111,16 +111,16 @@ public static class NetworkTransport {
             var host = context.DnsEndPoint.Host;
             var destination = context.InitialRequestMessage.RequestUri!;
             if (!host.Equals(origin.IdnHost,StringComparison.OrdinalIgnoreCase) || (useProxy && UsesProxy(destination,effectiveProxy))
-                || LocalHost(host) || IPAddress.TryParse(host,out _)) return await OpenSystemAsync(context.DnsEndPoint,ct);
+                || LocalHost(host) || IPAddress.TryParse(host,out _)) return await OpenSystemAsync(context.DnsEndPoint,ct).ConfigureAwait(false);
 
             IPAddress[] addresses;
             try {
-                addresses = await resolver.ResolveAsync(host, ct);
+                addresses = await resolver.ResolveAsync(host, ct).ConfigureAwait(false);
             } catch (Exception e) when (settings.SystemFallback && !ct.IsCancellationRequested && e is HttpRequestException or IOException or JsonException or OperationCanceledException) {
-                return await OpenSystemAsync(context.DnsEndPoint,ct);
+                return await OpenSystemAsync(context.DnsEndPoint,ct).ConfigureAwait(false);
             }
             // Fall back only on DNS failure, never replay an HTTP request or retry after TLS/auth failures.
-            return await OpenAsync(addresses,context.DnsEndPoint.Port,ct);
+            return await OpenAsync(addresses,context.DnsEndPoint.Port,ct).ConfigureAwait(false);
         };
         return new OwnedTransport(transport,resolver);
     }

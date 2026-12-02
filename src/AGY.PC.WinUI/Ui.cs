@@ -14,27 +14,39 @@ internal static class Ui {
         return root;
     }
 
-    public static Border Card(UIElement child, double padding = 20, double radius = 14) {
-        var card = (Border)XamlReader.Load("<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Background='{ThemeResource CardBackgroundFillColorDefaultBrush}' BorderBrush='{ThemeResource CardStrokeColorDefaultBrush}' BorderThickness='1'/>");
-        card.CornerRadius = new CornerRadius(radius);
-        card.Padding = new Thickness(padding);
-        card.Child = child;
-        return card;
+    private static readonly Dictionary<string, Style> SurfaceStyleCache = new(StringComparer.Ordinal);
+    private static Style? DividerStyleCache;
+
+    private static Style GetSurfaceStyle(string brush, bool bordered) {
+        var key = brush + "|" + (bordered ? "1" : "0");
+        if (SurfaceStyleCache.TryGetValue(key, out var cached)) return cached;
+        var xaml = bordered
+            ? $"<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Border'><Setter Property='Background' Value='{{ThemeResource {brush}}}'/><Setter Property='BorderBrush' Value='{{ThemeResource CardStrokeColorDefaultBrush}}'/><Setter Property='BorderThickness' Value='1'/></Style>"
+            : $"<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Border'><Setter Property='Background' Value='{{ThemeResource {brush}}}'/><Setter Property='BorderThickness' Value='0'/></Style>";
+        var style = (Style)XamlReader.Load(xaml);
+        SurfaceStyleCache[key] = style;
+        return style;
     }
 
-    public static Border Surface(UIElement child, string brush, Thickness padding, double radius = 12, bool bordered = true) {
-        var xaml = bordered
-            ? $"<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Background='{{ThemeResource {brush}}}' BorderBrush='{{ThemeResource CardStrokeColorDefaultBrush}}' BorderThickness='1'/>"
-            : $"<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Background='{{ThemeResource {brush}}}' BorderThickness='0'/>";
-        var border = (Border)XamlReader.Load(xaml);
-        border.Child = child;
-        border.Padding = padding;
-        border.CornerRadius = new CornerRadius(radius);
-        return border;
-    }
+    private static Style GetDividerStyle() =>
+        DividerStyleCache ??= (Style)XamlReader.Load("<Style xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' TargetType='Border'><Setter Property='Background' Value='{ThemeResource DividerStrokeColorDefaultBrush}'/></Style>");
+
+    public static Border Card(UIElement child, double padding = 20, double radius = 14) => new() {
+        Style = GetSurfaceStyle("CardBackgroundFillColorDefaultBrush", true),
+        CornerRadius = new CornerRadius(radius),
+        Padding = new Thickness(padding),
+        Child = child
+    };
+
+    public static Border Surface(UIElement child, string brush, Thickness padding, double radius = 12, bool bordered = true) => new() {
+        Style = GetSurfaceStyle(brush, bordered),
+        Child = child,
+        Padding = padding,
+        CornerRadius = new CornerRadius(radius)
+    };
 
     public static Border Divider(bool vertical = false) {
-        var line = (Border)XamlReader.Load("<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Background='{ThemeResource DividerStrokeColorDefaultBrush}'/>");
+        var line = new Border { Style = GetDividerStyle() };
         if (vertical) {
             line.Width = 1;
             line.HorizontalAlignment = HorizontalAlignment.Stretch;

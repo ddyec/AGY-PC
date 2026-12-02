@@ -12,7 +12,9 @@ public sealed class Workspace(IStateStore store) : IDisposable {
     private bool draining;
     private string scope = "";
     private ProfileState profile = new();
-    private readonly Dictionary<string, Session> sessionCache = [];
+    private readonly object stateGate = new();
+    private CancellationTokenSource? draftSaveCts;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Session> sessionCache = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Task<string?>> imageDownloads = [];
     private DateTimeOffset lastProfileCheck;
     private readonly Func<Credentials,GatewayClient>? factory;
@@ -53,7 +55,12 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         Publish();
     }
     public void SetTheme(string theme) { if(theme is not ("Default" or "Light" or "Dark"))return;profile.Theme=theme;Save(); }
-    public void SetPresentation(string value) { if (value is not ("原版" or "步骤摘要" or "结论优先")) return; profile.Presentation=value; Save(); }
+    public void SetPresentation(string value) {
+        if (value == "思考与执行") value = "步骤摘要";
+        if (value is not ("原版" or "步骤摘要" or "结论优先")) return;
+        profile.Presentation = value;
+        Save();
+    }
     public void SetSendShortcut(string value) { profile.SendShortcut = ComposerShortcuts.Normalize(value); Save(); Publish(); }
     public void SaveCustomSkill(string name, string description, string triggerText, string? filePath = null) {
         var cleanName = name.Trim();
@@ -118,7 +125,44 @@ public sealed class Workspace(IStateStore store) : IDisposable {
     }
     private GatewayClient Api => client ?? throw new InvalidOperationException("请先连接服务器。");
     private void Publish() => Changed?.Invoke();
-    private void Save() { if (scope.Length > 0) state.Profiles[scope] = profile; store.Save(state); }
+    private void Save() {
+        lock (stateGate) {
+            if (scope.Length > 0) state.Profiles[scope] = profile;
+            store.Save(state);
+        }
+    }
+    public void UpdateDraftDebounced(string text, Reference[]? references = null) {
+        lock (stateGate) {
+            profile.Drafts[Selected?.Id ?? "new"] = new(text, references ?? Draft.References);
+        }
+        CancellationTokenSource next;
+        lock (stateGate) {
+            draftSaveCts?.Cancel();
+            draftSaveCts?.Dispose();
+            draftSaveCts = new CancellationTokenSource();
+            next = draftSaveCts;
+        }
+        var ct = next.Token;
+        _ = Task.Run(async () => {
+            try {
+                await Task.Delay(500, ct).ConfigureAwait(false);
+                if (!ct.IsCancellationRequested) Save();
+            } catch (OperationCanceledException) { }
+            catch { }
+        }, ct);
+    }
+    public void FlushPendingDraftSave() {
+        var hadPending = false;
+        lock (stateGate) {
+            if (draftSaveCts is not null) {
+                draftSaveCts.Cancel();
+                draftSaveCts.Dispose();
+                draftSaveCts = null;
+                hadPending = true;
+            }
+        }
+        if (hadPending) Save();
+    }
     public async Task ConnectAsync(Credentials credentials) {
         var epoch = ++generation;
         watch?.Cancel(); client?.Dispose(); client = null; Status = null; Selected = null; Sessions = []; sessionCache.Clear();
@@ -168,7 +212,12 @@ public sealed class Workspace(IStateStore store) : IDisposable {
     }
     public async Task ReloadAsync() { Sessions = (await Api.JsonAsync<SessionsReply>("sessions")).Sessions; Publish(); }
     public void UpdateDraft(string text, Reference[]? references = null) {
-        profile.Drafts[Selected?.Id ?? "new"] = new(text,references ?? Draft.References);
+        lock (stateGate) {
+            draftSaveCts?.Cancel();
+            draftSaveCts?.Dispose();
+            draftSaveCts = null;
+            profile.Drafts[Selected?.Id ?? "new"] = new(text,references ?? Draft.References);
+        }
         Save();
     }
     public void AddReference(Reference reference) {
@@ -496,7 +545,7 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         int failures = 0;
         while (!ct.IsCancellationRequested && epoch == generation) {
             try {
-                await foreach (var snapshot in Api.EventsAsync(sid,ct)) {
+                await foreach (var snapshot in Api.EventsAsync(sid,ct).ConfigureAwait(false)) {
                     if (ct.IsCancellationRequested || epoch != generation || Selected?.Id != sid) return;
                     if (snapshot.Revision < Selected.Revision) continue;
                     sessionCache[snapshot.Id] = snapshot;
@@ -509,10 +558,10 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                 failures = 0;
                 if (Selected?.Running != true) {
                     if (!ct.IsCancellationRequested && epoch == generation && Selected?.Id == sid && (Selected.Approvals?.Length ?? 0) == 0 && string.IsNullOrEmpty(Selected.Error) && Pending is null && profile.Queues.TryGetValue(sid, out var queued) && queued.Count > 0) {
-                        await DrainQueueAsync();
+                        await DrainQueueAsync().ConfigureAwait(false);
                         return;
                     }
-                    await ReloadAsync();
+                    await ReloadAsync().ConfigureAwait(false);
                     if (Selected?.Id == sid && Sessions.FirstOrDefault(s => s.Id == sid) is { } updatedMeta && updatedMeta.Name != Selected.Name) {
                         Selected = Selected with { Name = updatedMeta.Name };
                         sessionCache[sid] = Selected;
@@ -526,7 +575,7 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                 if (failures >= 3) Notice = error is GatewayException ? error.Message : "网络中断，正在重新读取会话；不会自动重发任务。";
                 Publish();
             }
-            try { await Task.Delay(TimeSpan.FromSeconds(Math.Min(10,1+failures*2)),ct); } catch (OperationCanceledException) { return; }
+            try { await Task.Delay(TimeSpan.FromSeconds(Math.Min(10,1+failures*2)),ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
         }
     }
     public async Task StopAsync() {
@@ -610,7 +659,7 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         await VerifyProfileAsync();var sid=await EnsureSessionAsync();
         var remotePath=Selected?.Cwd is { Length: > 0 } cwd ? cwd : "";
         var temporary=Path.Combine(Path.GetTempPath(),"agy-project-"+Guid.NewGuid()+".zip");
-        try{await Api.DownloadAsync(sid,remotePath,temporary,snapshot:true);HybridBuild.ExtractSnapshot(temporary,destination);}
+        try{await Api.DownloadAsync(sid,remotePath,temporary,snapshot:true).ConfigureAwait(false);await Task.Run(()=>HybridBuild.ExtractSnapshot(temporary,destination)).ConfigureAwait(false);}
         finally{if(File.Exists(temporary))File.Delete(temporary);}
     }
     public Task<LimitReply> LimitsAsync(bool forceRefresh = true) => Api.JsonAsync<LimitReply>("limits",query:forceRefresh ? new() { ["refresh"] = "1" } : null);
@@ -621,13 +670,13 @@ public sealed class Workspace(IStateStore store) : IDisposable {
     }
     public async Task RenameAsync(Session session, string name) {
         await VerifyProfileAsync(); await Api.JsonAsync<Session>($"sessions/{GatewayClient.Id(session.Id)}",HttpMethod.Patch,new { name });
-        sessionCache.Remove(session.Id);
+        sessionCache.TryRemove(session.Id, out _);
         if (Selected?.Id == session.Id) await SelectAsync(session.Id); await ReloadAsync();
     }
     public async Task DeleteAsync(Session session) {
         if (Pending?.SessionID == session.Id) throw new InvalidOperationException("这条会话还有待确认发送，不能删除。");
         await VerifyProfileAsync(); await Api.JsonAsync<System.Text.Json.JsonElement>($"sessions/{GatewayClient.Id(session.Id)}",HttpMethod.Delete);
-        sessionCache.Remove(session.Id);
+        sessionCache.TryRemove(session.Id, out _);
         profile.Drafts.Remove(session.Id); profile.Queues.Remove(session.Id); Save(); if (Selected?.Id == session.Id) NewConversation(); await ReloadAsync();
     }
     private void StopHybridWorker() {
@@ -805,6 +854,6 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             Publish();
         }
     }
-    public void Disconnect() { StopHybridWorker(); watch?.Cancel(); client?.Dispose(); client = null; Status = null; Selected = null; sessionCache.Clear(); ++generation; state.Connection = null; Save(); scope = ""; profile = new(); Publish(); }
-    public void Dispose() { StopHybridWorker(); watch?.Cancel(); watch?.Dispose(); client?.Dispose(); }
+    public void Disconnect() { FlushPendingDraftSave(); StopHybridWorker(); watch?.Cancel(); client?.Dispose(); client = null; Status = null; Selected = null; sessionCache.Clear(); ++generation; state.Connection = null; Save(); scope = ""; profile = new(); Publish(); }
+    public void Dispose() { try { FlushPendingDraftSave(); } catch { } StopHybridWorker(); watch?.Cancel(); watch?.Dispose(); client?.Dispose(); }
 }

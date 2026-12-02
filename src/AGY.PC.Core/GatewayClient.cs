@@ -44,7 +44,7 @@ public sealed class GatewayClient : IDisposable {
         };
         if (response.Content.Headers.ContentType?.MediaType == "application/json") {
             try {
-                var data = await response.Content.ReadAsStringAsync(ct);
+                var data = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 using var json = JsonDocument.Parse(data);
                 if (json.RootElement.TryGetProperty("error",out var error) && error.GetString() is { Length: > 0 } detail) message = detail;
             } catch (JsonException) { }
@@ -55,9 +55,10 @@ public sealed class GatewayClient : IDisposable {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(65));
         using var request = Request(path,method ?? HttpMethod.Get,query);
         if (body is not null) request.Content = new StringContent(JsonSerializer.Serialize(body,Wire.Json),Encoding.UTF8,"application/json");
-        using var response = await http.SendAsync(request,deadline.Token);
-        await Validate(response,deadline.Token);
-        return JsonSerializer.Deserialize<T>(await response.Content.ReadAsStringAsync(deadline.Token),Wire.Json) ?? throw new InvalidDataException("服务器响应为空。");
+        using var response = await http.SendAsync(request,deadline.Token).ConfigureAwait(false);
+        await Validate(response,deadline.Token).ConfigureAwait(false);
+        var payload = await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<T>(payload,Wire.Json) ?? throw new InvalidDataException("服务器响应为空。");
     }
     public async Task<Attachment> UploadAsync(string sid, string local, CancellationToken ct = default) {
         var info = new FileInfo(local);
@@ -68,8 +69,10 @@ public sealed class GatewayClient : IDisposable {
         await using var stream = new FileStream(local,FileMode.Open,FileAccess.Read,FileShare.Read);
         request.Content = new StreamContent(stream); request.Content.Headers.ContentLength = stream.Length;
         request.Content.Headers.ContentType = new MediaTypeHeaderValue(Mime(info.Extension));
-        using var response = await http.SendAsync(request,deadline.Token); await Validate(response,deadline.Token);
-        return JsonSerializer.Deserialize<Attachment>(await response.Content.ReadAsStringAsync(deadline.Token),Wire.Json) ?? throw new InvalidDataException("上传响应无效。");
+        using var response = await http.SendAsync(request,deadline.Token).ConfigureAwait(false);
+        await Validate(response,deadline.Token).ConfigureAwait(false);
+        var payload = await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<Attachment>(payload,Wire.Json) ?? throw new InvalidDataException("上传响应无效。");
     }
     public async Task DownloadAsync(string sid, string remote, string destination, CancellationToken ct = default, bool snapshot = false, string? buildId = null, string? lease = null) {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromMinutes(5));
@@ -78,16 +81,17 @@ public sealed class GatewayClient : IDisposable {
         if (!string.IsNullOrEmpty(lease)) query["lease"] = lease;
         using var request = Request($"sessions/{Id(sid)}/{(snapshot ? "snapshot" : "files")}",HttpMethod.Get,query);
         request.Headers.Accept.Clear(); request.Headers.Accept.ParseAdd("*/*");
-        using var response = await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,deadline.Token); await Validate(response,deadline.Token);
+        using var response = await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,deadline.Token).ConfigureAwait(false);
+        await Validate(response,deadline.Token).ConfigureAwait(false);
         if (response.Content.Headers.ContentLength > FileRules.MaxFile) throw new InvalidDataException("下载文件超过 25 MiB。");
         var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".partial";
         try {
             await using (var target = new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
-                await using var source = await response.Content.ReadAsStreamAsync(deadline.Token);
+                await using var source = await response.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
                 var buffer = new byte[65536]; long total = 0; int count;
-                while ((count = await source.ReadAsync(buffer,deadline.Token)) != 0) {
+                while ((count = await source.ReadAsync(buffer,deadline.Token).ConfigureAwait(false)) != 0) {
                     total += count; if (total > FileRules.MaxFile) throw new InvalidDataException("下载文件超过 25 MiB。");
-                    await target.WriteAsync(buffer.AsMemory(0,count),deadline.Token);
+                    await target.WriteAsync(buffer.AsMemory(0,count),deadline.Token).ConfigureAwait(false);
                 }
                 if (response.Content.Headers.ContentLength is long expected && total != expected) throw new IOException("下载中断，文件尚未保存。");
                 target.Flush(true);
@@ -101,10 +105,11 @@ public sealed class GatewayClient : IDisposable {
         request.Version = HttpVersion.Version11;
         request.VersionPolicy = HttpVersionPolicy.RequestVersionOrLower;
         request.Headers.Accept.Clear(); request.Headers.Accept.ParseAdd("text/event-stream");
-        using var response = await streamHttp.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,deadline.Token); await Validate(response,deadline.Token);
+        using var response = await streamHttp.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,deadline.Token).ConfigureAwait(false);
+        await Validate(response,deadline.Token).ConfigureAwait(false);
         if (response.Content.Headers.ContentType?.MediaType != "text/event-stream") throw new InvalidDataException("服务器没有返回事件流。");
-        await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token);
-        await foreach (var data in Sse.ReadAsync(stream,deadline.Token)) {
+        await using var stream = await response.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
+        await foreach (var data in Sse.ReadAsync(stream,deadline.Token).ConfigureAwait(false)) {
             yield return JsonSerializer.Deserialize<Session>(data,Wire.Json) ?? throw new InvalidDataException("会话快照无效。");
         }
     }
@@ -122,7 +127,7 @@ public static class Sse {
     public static async IAsyncEnumerable<string> ReadAsync(Stream stream, [EnumeratorCancellation] CancellationToken ct = default) {
         using var reader = new StreamReader(stream,new UTF8Encoding(false,true),false,4096,true);
         var data = new StringBuilder();
-        while (await reader.ReadLineAsync(ct) is { } line) {
+        while (await reader.ReadLineAsync(ct).ConfigureAwait(false) is { } line) {
             if (line.Length == 0) {
                 if (data.Length > 0) { yield return data.ToString().TrimEnd('\n'); data.Clear(); }
             } else if (line.StartsWith("data:",StringComparison.Ordinal)) {

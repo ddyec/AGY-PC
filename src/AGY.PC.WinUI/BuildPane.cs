@@ -109,11 +109,19 @@ internal sealed class BuildPane {
         aiToggle.Toggled += (_, _) => {
             if (work.AiBuildsEnabled != aiToggle.IsOn) work.SetAiBuildsEnabled(aiToggle.IsOn);
         };
-        work.Changed += () => window.DispatcherQueue.TryEnqueue(() => {
-            if (aiToggle.IsOn != work.AiBuildsEnabled) aiToggle.IsOn = work.AiBuildsEnabled;
-            aiStatusText.Text = work.HybridStatus;
-            if (work.HybridTools.Length > 0) aiToolsText.Text = "已探测本机工具链：" + string.Join(" · ", work.HybridTools);
-        });
+        var statusSyncQueued = 0;
+        work.Changed += () => {
+            if (System.Threading.Interlocked.Exchange(ref statusSyncQueued, 1) != 0) return;
+            window.DispatcherQueue.TryEnqueue(() => {
+                System.Threading.Interlocked.Exchange(ref statusSyncQueued, 0);
+                if (aiToggle.IsOn != work.AiBuildsEnabled) aiToggle.IsOn = work.AiBuildsEnabled;
+                if (aiStatusText.Text != work.HybridStatus) aiStatusText.Text = work.HybridStatus;
+                if (work.HybridTools.Length > 0) {
+                    var toolsSummary = "已探测本机工具链：" + string.Join(" · ", work.HybridTools);
+                    if (aiToolsText.Text != toolsSummary) aiToolsText.Text = toolsSummary;
+                }
+            });
+        };
         var pendingLines = new System.Text.StringBuilder();
         var logFlushPending = false;
         var logGate = new object();
@@ -219,19 +227,39 @@ internal sealed class BuildPane {
         cancellation?.Dispose();
         cancellation = new();
         log.Text = "执行位置：" + HybridBuild.Label(plan.Target) + "\n";
-        var lines = new System.Text.StringBuilder();
+        var manualPending = new System.Text.StringBuilder();
+        var manualFlushPending = false;
+        var manualGate = new object();
         try {
-            var completed = await HybridBuild.RunAsync(plan, line => window.DispatcherQueue.TryEnqueue(() => {
-                if (lines.Length < 2 * 1024 * 1024) {
-                    lines.AppendLine(line);
-                    log.Text = lines.ToString();
+            var completed = await HybridBuild.RunAsync(plan, line => {
+                var shouldSchedule = false;
+                lock (manualGate) {
+                    manualPending.AppendLine(line);
+                    if (!manualFlushPending) {
+                        manualFlushPending = true;
+                        shouldSchedule = true;
+                    }
                 }
-            }), cancellation.Token);
-            log.Text = completed.Log + "\n退出码：" + completed.ExitCode;
+                if (shouldSchedule) {
+                    _ = Task.Delay(120).ContinueWith(_ => window.DispatcherQueue.TryEnqueue(() => {
+                        string batch;
+                        lock (manualGate) {
+                            batch = manualPending.ToString();
+                            manualPending.Clear();
+                            manualFlushPending = false;
+                        }
+                        if (batch.Length == 0) return;
+                        var combined = log.Text + batch;
+                        log.Text = combined.Length > 100000 ? combined[^60000..] : combined;
+                    }));
+                }
+            }, cancellation.Token);
+            var fullLog = completed.Log + "\n退出码：" + completed.ExitCode;
+            log.Text = fullLog.Length > 100000 ? fullLog[^60000..] : fullLog;
             var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AGY-PC", "BuildLogs");
             Directory.CreateDirectory(directory);
             lastLog = Path.Combine(directory, DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".txt");
-            await File.WriteAllTextAsync(lastLog, "目标：" + HybridBuild.Label(plan.Target) + "\n目录：" + plan.Directory + "\n命令：" + plan.Command + "\n" + log.Text);
+            await File.WriteAllTextAsync(lastLog, "目标：" + HybridBuild.Label(plan.Target) + "\n目录：" + plan.Directory + "\n命令：" + plan.Command + "\n" + fullLog);
         } finally {
             cancellation.Dispose();
             cancellation = null;

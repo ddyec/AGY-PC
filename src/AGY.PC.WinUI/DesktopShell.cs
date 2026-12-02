@@ -21,6 +21,7 @@ internal sealed class DesktopShell {
     private readonly TextBlock location = Ui.Text("工作区", 12.5);
     private readonly TextBlock pageName = Ui.Title("对话", 16);
     private readonly TextBlock chatHeading;
+    private readonly Border statusDot;
     private bool changing, narrow;
     internal string Page { get; private set; } = "chat";
     internal event Action<string>? Navigated;
@@ -159,7 +160,13 @@ internal sealed class DesktopShell {
         paneGrid.Children.Add(history);
 
         // Connection status footer bar
-        var statusDot = (Border)XamlReader.Load("<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Width='8' Height='8' CornerRadius='4' Background='{ThemeResource SystemFillColorSuccessBrush}' VerticalAlignment='Center'/>");
+        statusDot = new Border {
+            Width = 8,
+            Height = 8,
+            CornerRadius = new CornerRadius(4),
+            Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 34, 197, 94)),
+            VerticalAlignment = VerticalAlignment.Center
+        };
         connection.FontSize = 12;
         connection.TextWrapping = TextWrapping.NoWrap;
         connection.TextTrimming = TextTrimming.CharacterEllipsis;
@@ -255,6 +262,17 @@ internal sealed class DesktopShell {
         location.TextWrapping = TextWrapping.NoWrap;
         location.Text = project;
         location.TextTrimming = TextTrimming.CharacterEllipsis;
+    }
+
+    internal void SetConnectionTone(string tone) {
+        var color = tone switch {
+            "running" => Windows.UI.Color.FromArgb(255, 59, 130, 246),
+            "approval" => Windows.UI.Color.FromArgb(255, 245, 158, 11),
+            "error" => Windows.UI.Color.FromArgb(255, 239, 68, 68),
+            _ => Windows.UI.Color.FromArgb(255, 34, 197, 94)
+        };
+        if (statusDot.Background is Microsoft.UI.Xaml.Media.SolidColorBrush brush && brush.Color == color) return;
+        statusDot.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(color);
     }
 
     internal void Resize(double width) {

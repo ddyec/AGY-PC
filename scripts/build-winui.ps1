@@ -1,4 +1,4 @@
-param(
+﻿param(
     [ValidateSet('win-x64','win-arm64')][string]$Runtime='win-x64',
     [switch]$SkipUiCheck
 )
@@ -26,7 +26,7 @@ if (-not $SkipUiCheck) {
 Copy-Item README.md "$output/使用说明.md" -Force
 Copy-Item THIRD_PARTY_NOTICES.md $output -Force
 Copy-Item docs/licenses -Destination $output -Recurse -Force
-$archive=Join-Path (Get-Location) "dist/AGY-PC-2.0.0-beta.12-$Runtime.zip"
+$archive=Join-Path (Get-Location) "dist/AGY-PC-2.0.0-beta.13-$Runtime.zip"
 if (Test-Path $archive) { Remove-Item $archive }
 Compress-Archive -Path "$output/*" -DestinationPath $archive
 Write-Host "Windows 构建完成：$archive"

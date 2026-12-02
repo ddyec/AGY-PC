@@ -17,10 +17,12 @@ internal sealed class MainWindow : Window {
     private readonly DesktopShell shell;
     private readonly Grid conversationBody = new() { HorizontalAlignment = HorizontalAlignment.Stretch };
     private readonly TextBlock quickModelLabel = new() { TextTrimming = TextTrimming.CharacterEllipsis, TextWrapping = TextWrapping.NoWrap, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock quickPresentationLabel = new() { TextTrimming = TextTrimming.CharacterEllipsis, TextWrapping = TextWrapping.NoWrap, FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center };
     private readonly ScrollViewer approvalScroll = new() { MaxHeight = 180, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
         referenceScroll = new() { MaxHeight = 128, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
         queueScroll = new() { MaxHeight = 156, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     private readonly Button quickModel = new() { MinHeight = 32, Height = 32, Padding = new Thickness(10, 4, 10, 4), CornerRadius = new CornerRadius(8) };
+    private readonly Button quickPresentation = new() { MinHeight = 32, Height = 32, Padding = new Thickness(10, 4, 10, 4), CornerRadius = new CornerRadius(8) };
     private UIElement welcome = null!;
     private UIElement? activeImageOverlay;
     private string historySignature = "", effortFamily = "", dismissedNoticeKey = "";
@@ -67,10 +69,16 @@ internal sealed class MainWindow : Window {
     private AgySkillItem[] discoveredSkills = [];
     private readonly bool uiCheck;
     private bool busy, rendering, following = true, mentionOpen, loadingSession, pendingMessageRender, imeComposing;
-    private int sessionLoadEpoch;
+    private bool? lastStackedSuggestions;
+    private int sessionLoadEpoch, renderEnqueued, scrollEpoch;
     private DateTimeOffset lastMessageRenderAt;
     private Session[] currentHistoryItems = [];
-    private string signature = "", session = "";
+    private string signature = "", session = "", appliedTheme = "", renderedSessionId = "", renderedPresentation = "";
+    private readonly List<(string Fingerprint, UIElement Element)> renderedMessageCache = [];
+    private static readonly System.Text.RegularExpressions.Regex MarkdownLinkRegex = new(@"!?\[([^\]\n]{1,1024})\]\(([^\)\n]{1,8192})\)", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
+    private static readonly System.Text.RegularExpressions.Regex MarkdownInlineTokenRegex = new(@"(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
+    private static readonly System.Text.RegularExpressions.Regex MarkdownListLineRegex = new(@"^(\s*)([-*+]|\d+\.)\s+(.*)$", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
+    private static readonly System.Text.RegularExpressions.Regex MarkdownListPrefixRegex = new(@"^(\s*)([-*+]|\d+\.)\s+", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
     private readonly UIElement login, chat, skillsPage, settings;
 
     public MainWindow(Workspace work, bool uiCheck) {
@@ -143,6 +151,7 @@ internal sealed class MainWindow : Window {
         latest.Visibility = Visibility.Collapsed;
 
         ConfigureQuickModelButton();
+        ConfigureQuickPresentationButton();
 
         shell = new DesktopShell(
             history,
@@ -186,7 +195,7 @@ internal sealed class MainWindow : Window {
         composer.TextChanged += (_, _) => {
             if (rendering || !work.Connected) return;
             try {
-                FlushDraft();
+                FlushDraft(persistImmediately: false);
                 UpdateSendState();
                 if (composer.Text.EndsWith('@') && !mentionOpen) Run(MentionAsync);
             } catch (Exception e) { Error(e); }
@@ -312,13 +321,19 @@ internal sealed class MainWindow : Window {
             } catch (Exception e) { Error(e); }
         };
 
-        work.Changed += () => DispatcherQueue.TryEnqueue(Render);
+        work.Changed += () => {
+            if (Interlocked.Exchange(ref renderEnqueued, 1) != 0) return;
+            DispatcherQueue.TryEnqueue(() => {
+                Interlocked.Exchange(ref renderEnqueued, 0);
+                Render();
+            });
+        };
         root.Loaded += (_, _) => {
             SyncTitleBar();
             if (uiCheck) { _ = CaptureThemesAsync(); return; }
             if (work.SavedConnection is { } saved) Run(() => work.ConnectAsync(saved));
         };
-        Closed += (_, _) => { builds.Cancel(); work.Dispose(); };
+        Closed += (_, _) => { FlushDraft(persistImmediately: true); builds.Cancel(); work.Dispose(); };
         Render();
         StartupLog.Mark("window.constructor.ready");
     }
@@ -397,6 +412,45 @@ internal sealed class MainWindow : Window {
             syncingFlyout = false;
         };
         quickModel.Flyout = flyout;
+    }
+
+    private void ConfigureQuickPresentationButton() {
+        var icon = Ui.FluentGlyph("\uE8FD", 12.5);
+        icon.Opacity = 0.8;
+        var chevron = Ui.FluentGlyph("\uE70E", 10);
+        chevron.Opacity = 0.72;
+        var contentRow = Ui.Inline(icon, quickPresentationLabel, chevron);
+        contentRow.Spacing = 5;
+        quickPresentation.Content = contentRow;
+        ToolTipService.SetToolTip(quickPresentation, "切换思考与执行展示模式");
+
+        var menu = new MenuFlyout {
+            Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.TopEdgeAlignedLeft
+        };
+        void AddModeItem(string id, string label) {
+            var item = new ToggleMenuFlyoutItem { Text = label, Tag = id };
+            item.Click += (_, _) => {
+                if (rendering || work.Presentation == id) return;
+                try {
+                    work.SetPresentation(id);
+                    signature = "";
+                    Render();
+                } catch (Exception err) {
+                    Error(err);
+                }
+            };
+            menu.Items.Add(item);
+        }
+        AddModeItem("步骤摘要", "思考与执行（按时间线交错展示）");
+        AddModeItem("结论优先", "结论优先（顶部展示结论）");
+        AddModeItem("原版", "原版（完整展开全部步骤）");
+        menu.Opening += (_, _) => {
+            var current = work.Presentation == "思考与执行" ? "步骤摘要" : work.Presentation;
+            foreach (var entry in menu.Items.OfType<ToggleMenuFlyoutItem>()) {
+                entry.IsChecked = string.Equals(entry.Tag as string, current, StringComparison.Ordinal);
+            }
+        };
+        quickPresentation.Flyout = menu;
     }
 
     private UIElement MakeLogin() {
@@ -483,6 +537,8 @@ internal sealed class MainWindow : Window {
         var suggestionsGrid = new Grid { ColumnSpacing = 12, RowSpacing = 10, HorizontalAlignment = HorizontalAlignment.Stretch, MaxWidth = 680 };
         void LayoutSuggestions(double width) {
             var stackVertically = width > 0 && width < 560;
+            if (lastStackedSuggestions == stackVertically) return;
+            lastStackedSuggestions = stackVertically;
             suggestionsGrid.ColumnDefinitions.Clear();
             suggestionsGrid.RowDefinitions.Clear();
             if (stackVertically) {
@@ -514,13 +570,19 @@ internal sealed class MainWindow : Window {
         var emptyFrame = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
         emptyFrame.Children.Add(greeting);
         conversationBody.SizeChanged += (_, _) => {
-            emptyFrame.MinHeight = Math.Max(280, conversationBody.ActualHeight - 16);
+            var nextMinH = Math.Max(280, conversationBody.ActualHeight - 16);
+            if (Math.Abs(emptyFrame.MinHeight - nextMinH) >= 1) emptyFrame.MinHeight = nextMinH;
             LayoutSuggestions(conversationBody.ActualWidth);
             if (conversationBody.ActualWidth > 32) {
-                var targetW = Math.Max(280, conversationBody.ActualWidth - 16);
-                messages.Width = targetW;
-                messages.MaxWidth = targetW;
+                var targetW = Math.Min(980, Math.Max(280, conversationBody.ActualWidth - 24));
+                if (double.IsNaN(messages.Width) || Math.Abs(messages.Width - targetW) >= 1) {
+                    messages.Width = targetW;
+                    messages.MaxWidth = targetW;
+                    messages.HorizontalAlignment = HorizontalAlignment.Center;
+                }
             }
+            var nextModelMaxW = Math.Max(120, Math.Min(280, conversationBody.ActualWidth - 360));
+            if (Math.Abs(quickModel.MaxWidth - nextModelMaxW) >= 1) quickModel.MaxWidth = nextModelMaxW;
         };
         welcome = new ScrollViewer {
             Content = emptyFrame,
@@ -545,14 +607,13 @@ internal sealed class MainWindow : Window {
         toolbar.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         toolbar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
 
-        conversationBody.SizeChanged += (_, _) => quickModel.MaxWidth = Math.Max(120, Math.Min(280, conversationBody.ActualWidth - 320));
         quickModel.MaxWidth = 260;
 
         var attachBtn = Ui.ToolbarButton("附件", Symbol.Attach, "上传文件到当前对话", () => Run(UploadAsync));
         var pasteBtn = Ui.ToolbarButton("粘贴图片", Symbol.Paste, "从剪贴板直接粘贴截图或文件（Ctrl+V）", () => Run(() => PasteClipboardAsync(Clipboard.GetContent(), true)));
         var mentionBtn = Ui.ToolbarButton("@ 引用", null, "引用工作区文件、文件夹或指定路径", () => Run(MentionAsync));
         var skillsBtn = Ui.ToolbarButton("/ 技能与指令", null, "选择斜杠工作流或 Skills", () => Run(SkillsPickerAsync));
-        var actions = Ui.Inline(attachBtn, pasteBtn, mentionBtn, skillsBtn, quickModel);
+        var actions = Ui.Inline(attachBtn, pasteBtn, mentionBtn, skillsBtn, quickModel, quickPresentation);
         actions.Spacing = 6;
         var actionsScroll = new ScrollViewer {
             Content = actions,
@@ -571,8 +632,11 @@ internal sealed class MainWindow : Window {
 
         var box = Ui.Surface(input, "CardBackgroundFillColorDefaultBrush", new Thickness(16, 12, 14, 10), 16);
         box.HorizontalAlignment = HorizontalAlignment.Stretch;
-        Grid.SetRow(box, 1);
-        page.Children.Add(box);
+        box.MaxWidth = 980;
+        var boxHost = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
+        boxHost.Children.Add(box);
+        Grid.SetRow(boxHost, 1);
+        page.Children.Add(boxHost);
 
         return page;
     }
@@ -744,9 +808,9 @@ internal sealed class MainWindow : Window {
         theme.Items.Add(new Choice("Default", "跟随 Windows"));
         theme.Items.Add(new Choice("Light", "浅色"));
         theme.Items.Add(new Choice("Dark", "深色"));
-        presentation.Items.Add(new Choice("步骤摘要", "思考摘要 · 直接展示思考过程，自动折叠工具调用"));
-        presentation.Items.Add(new Choice("结论优先", "结论优先 · 直接展示结论，折叠思考与工具"));
-        presentation.Items.Add(new Choice("原版", "原版 · 展示全部思考、工具与结论"));
+        presentation.Items.Add(new Choice("步骤摘要", "思考与执行 · 按时间线交错展示思考与工具步骤"));
+        presentation.Items.Add(new Choice("结论优先", "结论优先 · 顶部展示结论，底部折叠过程"));
+        presentation.Items.Add(new Choice("原版", "原版 · 完整展开全部思考、工具与结论"));
         sendShortcut.Items.Add(new Choice("enter", "Enter 发送 · Shift+Enter 换行（Ctrl+Enter 亦可发送）"));
         sendShortcut.Items.Add(new Choice("ctrl-enter", "Ctrl+Enter 发送 · Enter 换行"));
 
@@ -856,21 +920,26 @@ internal sealed class MainWindow : Window {
     private void ScrollToBottom(bool disableAnimation = true) {
         following = true;
         latest.Visibility = Visibility.Collapsed;
+        var epoch = ++scrollEpoch;
         void DoScroll() {
-            if (!following) return;
+            if (!following || epoch != scrollEpoch) return;
+            var targetY = transcript.ScrollableHeight;
+            if (targetY <= 0) return;
+            if (Math.Abs(transcript.VerticalOffset - targetY) < 1) {
+                latest.Visibility = Visibility.Collapsed;
+                return;
+            }
             var old = rendering;
             rendering = true;
             try {
-                transcript.UpdateLayout();
-                transcript.ChangeView(null, double.MaxValue, null, disableAnimation);
+                transcript.ChangeView(null, targetY, null, disableAnimation);
                 latest.Visibility = Visibility.Collapsed;
             } finally {
                 rendering = old;
             }
         }
-        DispatcherQueue.TryEnqueue(DoScroll);
-        _ = Task.Delay(60).ContinueWith(_ => DispatcherQueue.TryEnqueue(DoScroll));
-        _ = Task.Delay(180).ContinueWith(_ => DispatcherQueue.TryEnqueue(DoScroll));
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, DoScroll);
+        _ = Task.Delay(120).ContinueWith(_ => DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, DoScroll));
     }
 
     private async void SelectSessionAsync(string id, bool forceRefresh = false) {
@@ -949,8 +1018,10 @@ internal sealed class MainWindow : Window {
         }
     }
 
-    private void FlushDraft() {
-        if (work.Connected && !rendering) work.UpdateDraft(composer.Text);
+    private void FlushDraft(bool persistImmediately = true) {
+        if (!work.Connected || rendering) return;
+        if (persistImmediately) work.UpdateDraft(composer.Text);
+        else work.UpdateDraftDebounced(composer.Text);
     }
 
     private void History() {
@@ -1038,6 +1109,11 @@ internal sealed class MainWindow : Window {
             shell.View.Visibility = work.Connected ? Visibility.Visible : Visibility.Collapsed;
             progress.IsActive = busy || loadingSession;
             connection.Text = uiCheck && work.Connected ? "离线预览 · 示例数据" : (busy || loadingSession) ? "正在处理…" : work.ConnectionLabel;
+            shell.SetConnectionTone(
+                !work.Connected || work.ConnectionLabel.Contains("中断") || work.ConnectionLabel.Contains("失败") ? "error"
+                : work.Selected?.Approvals?.Length > 0 ? "approval"
+                : work.Selected?.Running == true || busy || loadingSession ? "running"
+                : "ready");
 
             var rawError = work.Selected?.Error ?? work.Notice;
             var noticeKey = CurrentNoticeKey();
@@ -1069,6 +1145,7 @@ internal sealed class MainWindow : Window {
             quickModelLabel.Text = familyName + " · " + FileRules.EffortLabel(work.Settings.Effort);
             ToolTipService.SetToolTip(quickModel, "切换模型与思考强度");
             quickModel.IsEnabled = !busy && work.Pending is null;
+            quickPresentationLabel.Text = FileRules.PresentationLabel(work.Presentation);
             composer.IsReadOnly = busy || work.Pending is not null;
 
             if (!ReferenceEquals(catalog, work.Families)) {
@@ -1187,6 +1264,8 @@ internal sealed class MainWindow : Window {
     }
 
     private void ApplyTheme() {
+        if (appliedTheme == work.Theme) return;
+        appliedTheme = work.Theme;
         root.RequestedTheme = work.Theme switch {
             "Light" => ElementTheme.Light,
             "Dark" => ElementTheme.Dark,
@@ -1261,49 +1340,6 @@ internal sealed class MainWindow : Window {
         if (work.Connected && work.SavedConnection is { } saved) await work.ConnectAsync(saved);
     }
 
-    private static string SummarizeLine(string text, string fallback) {
-        foreach (var raw in text.Split('\n')) {
-            var line = raw.Trim().TrimStart('#', '*', '-', '>', ' ');
-            if (line.Length > 0 && !line.StartsWith("```")) {
-                return line.Length > 72 ? line[..72] + "…" : line;
-            }
-        }
-        return fallback;
-    }
-
-    private static string DescribeTool(ToolCall tool) {
-        var action = tool.Name switch {
-            "read_file" or "view_file" or "read" => "读取文件",
-            "write_file" or "write_to_file" or "write" => "写入文件",
-            "edit_file" or "replace_file_content" or "multi_replace_file_content" or "edit" => "修改文件",
-            "run_command" or "bash" => "执行命令",
-            "search_web" => "检索网页",
-            "grep" or "grep_search" => "检索代码内容",
-            "find" or "find_by_name" => "查找文件",
-            "invoke_subagent" => "调用子代理",
-            _ => tool.Name
-        };
-        var detail = "";
-        try {
-            if (tool.Parameters.ValueKind == JsonValueKind.Object) {
-                foreach (var key in new[] { "toolSummary", "Path", "TargetFile", "AbsolutePath", "path", "CommandLine", "query", "Role" }) {
-                    if (tool.Parameters.TryGetProperty(key, out var prop) && prop.ValueKind == JsonValueKind.String && prop.GetString() is { Length: > 0 } val) {
-                        detail = key is "Path" or "TargetFile" or "AbsolutePath" or "path" ? Ui.Tail(val) : (val.Length > 48 ? val[..48] + "…" : val);
-                        break;
-                    }
-                }
-            }
-        } catch { }
-        var stateLabel = tool.IsError == true ? "失败" : tool.State switch {
-            "DONE" or "done" or "completed" => "已完成",
-            "ACTIVE" or "active" or "running" => "执行中",
-            _ => tool.State
-        };
-        return action
-            + (detail.Length > 0 ? " · " + detail : "")
-            + (stateLabel.Length > 0 ? " · " + stateLabel : "");
-    }
-
     private static UIElement RenderToolDetails(ToolCall tool) {
         var stack = Ui.Stack();
         stack.Spacing = 6;
@@ -1359,19 +1395,598 @@ internal sealed class MainWindow : Window {
         return expander;
     }
 
-    private UIElement RenderProcessItem((int Order, string Kind, string Title, string RawText, Func<UIElement> ContentFactory) item) {
-        if (item.Kind == "thinking") {
-            var thinkHeader = Ui.SectionLabel("💡 " + item.Title);
-            return Ui.Surface(Ui.Stack(thinkHeader, item.ContentFactory()), "LayerFillColorAltBrush", new Thickness(12, 10, 12, 10), 10);
+    private UIElement RenderThinkingCard(string text, bool initiallyExpanded) {
+        var full = text.Trim();
+        var excerpt = TimelinePresentation.Excerpt(full, 420);
+        var truncated = !string.Equals(excerpt, full, StringComparison.Ordinal);
+        var expanded = initiallyExpanded || !truncated;
+
+        var headerGrid = new Grid { ColumnSpacing = 8 };
+        headerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+
+        var brainIcon = Ui.FluentGlyph("\uEA80", 13);
+        brainIcon.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 147, 112, 219));
+        var titleText = Ui.Text("思考", 12.5);
+        titleText.FontWeight = new Windows.UI.Text.FontWeight(600);
+        titleText.Opacity = 0.76;
+        var leftHeader = Ui.Inline(brainIcon, titleText);
+        leftHeader.Spacing = 6;
+        headerGrid.Children.Add(leftHeader);
+
+        var bodyHost = new Border {
+            Opacity = 0.86,
+            Child = MessageText(expanded ? full : excerpt)
+        };
+
+        if (truncated) {
+            var toggleLabel = Ui.Text(expanded ? "收起" : "展开", 12);
+            toggleLabel.FontWeight = new Windows.UI.Text.FontWeight(500);
+            var toggleBtn = new Button {
+                Content = toggleLabel,
+                Padding = new Thickness(8, 2, 8, 2),
+                MinHeight = 24,
+                CornerRadius = new CornerRadius(6),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                BorderThickness = new Thickness(0)
+            };
+            toggleBtn.Click += (_, _) => {
+                expanded = !expanded;
+                toggleLabel.Text = expanded ? "收起" : "展开";
+                bodyHost.Child = MessageText(expanded ? full : excerpt);
+            };
+            Grid.SetColumn(toggleBtn, 1);
+            headerGrid.Children.Add(toggleBtn);
         }
-        if (item.Kind == "guidance") {
-            var guidanceHeader = Ui.SectionLabel("🧭 " + item.Title);
-            return Ui.Surface(Ui.Stack(guidanceHeader, item.ContentFactory()), "LayerFillColorAltBrush", new Thickness(12, 10, 12, 10), 10);
+
+        var stack = Ui.Stack(headerGrid, bodyHost);
+        stack.Spacing = 8;
+
+        var accentBar = new Border {
+            Width = 3,
+            CornerRadius = new CornerRadius(1.5),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(165, 147, 112, 219)),
+            VerticalAlignment = VerticalAlignment.Stretch
+        };
+        var layout = new Grid { ColumnSpacing = 12 };
+        layout.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        layout.Children.Add(accentBar);
+        Grid.SetColumn(stack, 1);
+        layout.Children.Add(stack);
+
+        return Ui.Surface(layout, "LayerFillColorAltBrush", new Thickness(12, 11, 14, 11), 12);
+    }
+
+    private UIElement RenderStepCard(string text, bool initiallyExpanded) {
+        var full = text.Trim();
+        var excerpt = TimelinePresentation.Excerpt(full, 420);
+        var truncated = !string.Equals(excerpt, full, StringComparison.Ordinal);
+        var expanded = initiallyExpanded || !truncated;
+
+        var headerGrid = new Grid { ColumnSpacing = 8 };
+        headerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+
+        var stepIcon = Ui.FluentGlyph("\uE8BD", 12.5);
+        stepIcon.Opacity = 0.78;
+        var titleText = Ui.Text("阶段进展", 12.5);
+        titleText.FontWeight = new Windows.UI.Text.FontWeight(600);
+        titleText.Opacity = 0.76;
+        var leftHeader = Ui.Inline(stepIcon, titleText);
+        leftHeader.Spacing = 6;
+        headerGrid.Children.Add(leftHeader);
+
+        var bodyHost = new Border {
+            Child = MessageText(expanded ? full : excerpt)
+        };
+
+        if (truncated) {
+            var toggleLabel = Ui.Text(expanded ? "收起" : "展开", 12);
+            toggleLabel.FontWeight = new Windows.UI.Text.FontWeight(500);
+            var toggleBtn = new Button {
+                Content = toggleLabel,
+                Padding = new Thickness(8, 2, 8, 2),
+                MinHeight = 24,
+                CornerRadius = new CornerRadius(6),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                BorderThickness = new Thickness(0)
+            };
+            toggleBtn.Click += (_, _) => {
+                expanded = !expanded;
+                toggleLabel.Text = expanded ? "收起" : "展开";
+                bodyHost.Child = MessageText(expanded ? full : excerpt);
+            };
+            Grid.SetColumn(toggleBtn, 1);
+            headerGrid.Children.Add(toggleBtn);
         }
-        if (item.Kind == "step") {
-            return Ui.Surface(item.ContentFactory(), "LayerFillColorAltBrush", new Thickness(12, 10, 12, 10), 10);
+
+        var stack = Ui.Stack(headerGrid, bodyHost);
+        stack.Spacing = 8;
+
+        var accentBar = new Border {
+            Width = 3,
+            CornerRadius = new CornerRadius(1.5),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(165, 59, 130, 246)),
+            VerticalAlignment = VerticalAlignment.Stretch
+        };
+        var layout = new Grid { ColumnSpacing = 12 };
+        layout.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        layout.Children.Add(accentBar);
+        Grid.SetColumn(stack, 1);
+        layout.Children.Add(stack);
+
+        return Ui.Surface(layout, "LayerFillColorAltBrush", new Thickness(12, 11, 14, 11), 12);
+    }
+
+    private UIElement RenderGuidanceCard(string text) {
+        var icon = Ui.FluentGlyph("\uE72A", 12.5);
+        icon.Opacity = 0.85;
+        var label = Ui.Text("运行中补充引导", 12.5);
+        label.FontWeight = new Windows.UI.Text.FontWeight(600);
+        label.Opacity = 0.82;
+        var header = Ui.Inline(icon, label);
+        header.Spacing = 6;
+        var stack = Ui.Stack(header, MessageText(text));
+        stack.Spacing = 6;
+        return Ui.Surface(stack, "LayerFillColorAltBrush", new Thickness(14, 10, 14, 10), 12);
+    }
+
+    private static UIElement RenderToolActionRow(ToolCall tool) {
+        var brief = TimelinePresentation.DescribeTool(tool);
+        var expanded = false;
+        var loaded = false;
+
+        var rowGrid = new Grid { ColumnSpacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
+        rowGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        rowGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        rowGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        rowGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        rowGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+
+        UIElement iconEl;
+        if (brief.Active) {
+            iconEl = new ProgressRing { Width = 14, Height = 14, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
+        } else if (brief.Failed) {
+            var warn = Ui.FluentGlyph("\uE7BA", 13);
+            warn.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 224, 122, 0));
+            iconEl = warn;
+        } else {
+            var glyph = Ui.FluentGlyph(brief.Glyph, 13);
+            glyph.Foreground = brief.Action switch {
+                "写入" or "修改" => new SolidColorBrush(Windows.UI.Color.FromArgb(255, 16, 185, 129)),
+                "命令" => new SolidColorBrush(Windows.UI.Color.FromArgb(255, 139, 92, 246)),
+                "读取" or "搜索内容" or "查找文件" or "浏览目录" or "网页搜索" or "读取网页" => new SolidColorBrush(Windows.UI.Color.FromArgb(255, 59, 130, 246)),
+                _ => glyph.Foreground
+            };
+            if (glyph.Foreground is null) glyph.Opacity = 0.82;
+            iconEl = glyph;
         }
-        return LazyExpander(item.Title, item.ContentFactory, 8);
+        rowGrid.Children.Add(iconEl);
+
+        var actionText = Ui.Text(brief.Action, 12.5);
+        actionText.FontWeight = new Windows.UI.Text.FontWeight(600);
+        actionText.TextWrapping = TextWrapping.NoWrap;
+        actionText.VerticalAlignment = VerticalAlignment.Center;
+        if (brief.Failed) actionText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 224, 122, 0));
+        Grid.SetColumn(actionText, 1);
+        rowGrid.Children.Add(actionText);
+
+        if (brief.Detail.Length > 0) {
+            var detailText = Ui.Text(brief.Detail, 12);
+            detailText.FontFamily = new FontFamily("Cascadia Code, Consolas, monospace");
+            detailText.TextWrapping = TextWrapping.NoWrap;
+            detailText.TextTrimming = TextTrimming.CharacterEllipsis;
+            detailText.Opacity = 0.7;
+            detailText.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(detailText, 2);
+            rowGrid.Children.Add(detailText);
+        }
+
+        if (brief.Failed) {
+            var failBadge = Ui.Text("失败", 11.5);
+            failBadge.FontWeight = new Windows.UI.Text.FontWeight(600);
+            failBadge.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 224, 122, 0));
+            failBadge.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(failBadge, 3);
+            rowGrid.Children.Add(failBadge);
+        }
+
+        var chevron = Ui.FluentGlyph("\uE76C", 10);
+        chevron.Opacity = 0.55;
+        Grid.SetColumn(chevron, 4);
+        rowGrid.Children.Add(chevron);
+
+        var headerBtn = new Button {
+            Content = rowGrid,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(11, 7, 11, 7),
+            MinHeight = 32,
+            CornerRadius = new CornerRadius(9),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0)
+        };
+
+        var detailDivider = Ui.Divider();
+        detailDivider.Opacity = 0.45;
+        var detailHost = new Border { Padding = new Thickness(11, 8, 11, 10) };
+        var detailPanel = Ui.Stack(detailDivider, detailHost);
+        detailPanel.Spacing = 0;
+        detailPanel.Visibility = Visibility.Collapsed;
+
+        var capturedTool = tool;
+        headerBtn.Click += (_, _) => {
+            expanded = !expanded;
+            chevron.Glyph = expanded ? "\uE70E" : "\uE76C";
+            if (expanded && !loaded) {
+                loaded = true;
+                detailHost.Child = RenderToolDetails(capturedTool);
+            }
+            detailPanel.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        };
+
+        var container = Ui.Stack(headerBtn, detailPanel);
+        container.Spacing = 0;
+        return Ui.Surface(container, "CardBackgroundFillColorDefaultBrush", new Thickness(0), 9);
+    }
+
+    private static UIElement RenderToolGroup(TimelineSection section, bool defaultExpanded) {
+        var expanded = defaultExpanded;
+        var loaded = defaultExpanded;
+        var tools = section.Tools;
+        var active = tools.Any(t => TimelinePresentation.DescribeTool(t).Active);
+        var hasError = tools.Any(t => t.IsError == true);
+
+        var headerGrid = new Grid { ColumnSpacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
+        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+
+        UIElement iconEl;
+        if (active) {
+            iconEl = new ProgressRing { Width = 14, Height = 14, IsActive = true, VerticalAlignment = VerticalAlignment.Center };
+        } else if (hasError) {
+            var warn = Ui.FluentGlyph("\uE7BA", 13);
+            warn.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 224, 122, 0));
+            iconEl = warn;
+        } else {
+            var hammer = Ui.FluentGlyph("\uE90F", 13);
+            hammer.Opacity = 0.85;
+            iconEl = hammer;
+        }
+        headerGrid.Children.Add(iconEl);
+
+        var titleText = Ui.Text($"执行步骤 · {tools.Length} 项", 12.5);
+        titleText.FontWeight = new Windows.UI.Text.FontWeight(600);
+        if (hasError) titleText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 224, 122, 0));
+
+        var previewText = Ui.Caption(TimelinePresentation.ToolGroupPreview(tools));
+        previewText.FontSize = 11.5;
+        previewText.TextWrapping = TextWrapping.NoWrap;
+        previewText.TextTrimming = TextTrimming.CharacterEllipsis;
+        previewText.Visibility = expanded ? Visibility.Collapsed : Visibility.Visible;
+
+        var titleStack = Ui.Stack(titleText, previewText);
+        titleStack.Spacing = 2;
+        Grid.SetColumn(titleStack, 1);
+        headerGrid.Children.Add(titleStack);
+
+        var chevron = Ui.FluentGlyph(expanded ? "\uE70E" : "\uE70D", 10.5);
+        chevron.Opacity = 0.6;
+        Grid.SetColumn(chevron, 2);
+        headerGrid.Children.Add(chevron);
+
+        var toggleBtn = new Button {
+            Content = headerGrid,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(12, 8, 12, 8),
+            MinHeight = 34,
+            CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0)
+        };
+        var headerPill = Ui.Surface(toggleBtn, "LayerFillColorAltBrush", new Thickness(0), 10);
+
+        var rowsStack = Ui.Stack();
+        rowsStack.Spacing = 6;
+        rowsStack.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+
+        void PopulateRows() {
+            foreach (var tool in tools) {
+                rowsStack.Children.Add(RenderToolActionRow(tool));
+            }
+        }
+        if (loaded) PopulateRows();
+
+        toggleBtn.Click += (_, _) => {
+            expanded = !expanded;
+            chevron.Glyph = expanded ? "\uE70E" : "\uE70D";
+            previewText.Visibility = expanded ? Visibility.Collapsed : Visibility.Visible;
+            if (expanded && !loaded) {
+                loaded = true;
+                PopulateRows();
+            }
+            rowsStack.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        };
+
+        var groupStack = Ui.Stack(headerPill, rowsStack);
+        groupStack.Spacing = 6;
+        return groupStack;
+    }
+
+    private UIElement RenderTimelineSection(TimelineSection section, bool defaultExpandTools, bool expandThinkingByDefault) => section.Kind switch {
+        TimelineSectionKind.Thinking => RenderThinkingCard(section.Text, expandThinkingByDefault),
+        TimelineSectionKind.Step => RenderStepCard(section.Text, expandThinkingByDefault),
+        TimelineSectionKind.Guidance => RenderGuidanceCard(section.Text),
+        TimelineSectionKind.ToolGroup => RenderToolGroup(section, defaultExpandTools),
+        _ => new Grid()
+    };
+
+    private UIElement RenderTimelineSections(TimelineSection[] sections, bool isRunning, bool expandAllThinking, int maxInlineSections) {
+        var stack = Ui.Stack();
+        stack.Spacing = 10;
+        var inlineStart = maxInlineSections > 0 && sections.Length > maxInlineSections
+            ? sections.Length - Math.Max(6, maxInlineSections / 2)
+            : 0;
+        if (inlineStart > 0) {
+            var early = sections.Take(inlineStart).ToArray();
+            var earlyToolCount = early.Where(s => s.Kind == TimelineSectionKind.ToolGroup).Sum(s => s.Tools.Length);
+            var earlyThinkCount = early.Count(s => s.Kind == TimelineSectionKind.Thinking);
+            var parts = new List<string>();
+            if (earlyThinkCount > 0) parts.Add($"{earlyThinkCount} 段思考");
+            if (earlyToolCount > 0) parts.Add($"{earlyToolCount} 项执行");
+            var label = parts.Count > 0
+                ? $"展开更早的过程（{string.Join(" · ", parts)}）"
+                : $"展开更早的 {early.Length} 组过程";
+            stack.Children.Add(LazyExpander(
+                label,
+                () => {
+                    var earlyStack = Ui.Stack();
+                    earlyStack.Spacing = 10;
+                    foreach (var s in early) {
+                        var expandTools = expandAllThinking || s.Tools.Length <= 6;
+                        earlyStack.Children.Add(RenderTimelineSection(s, expandTools, expandAllThinking));
+                    }
+                    return earlyStack;
+                },
+                10));
+        }
+
+        for (var i = inlineStart; i < sections.Length; i++) {
+            var s = sections[i];
+            var expandTools = isRunning || expandAllThinking || s.Tools.Length <= 6;
+            stack.Children.Add(RenderTimelineSection(s, expandTools, expandAllThinking));
+        }
+        return stack;
+    }
+
+    private UIElement RenderSettledProcessSummary(TimelineSection[] sections) {
+        var summary = TimelinePresentation.SummarizeSettled(sections);
+        var hasError = sections.Any(s => s.Kind == TimelineSectionKind.ToolGroup && s.Tools.Any(t => t.IsError == true));
+        var expanded = false;
+        var loaded = false;
+
+        var headerGrid = new Grid { ColumnSpacing = 10, HorizontalAlignment = HorizontalAlignment.Stretch };
+        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+
+        var icon = Ui.FluentGlyph(hasError ? "\uE7BA" : "\uE90F", 13.5);
+        if (hasError) icon.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 224, 122, 0));
+        else icon.Opacity = 0.85;
+        headerGrid.Children.Add(icon);
+
+        var titleText = Ui.Text(summary.Title, 12.5);
+        titleText.FontWeight = new Windows.UI.Text.FontWeight(600);
+        if (hasError) titleText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 224, 122, 0));
+
+        var detailText = Ui.Caption(summary.Detail);
+        detailText.FontSize = 11.5;
+        detailText.TextWrapping = TextWrapping.NoWrap;
+        detailText.TextTrimming = TextTrimming.CharacterEllipsis;
+
+        var textStack = Ui.Stack(titleText, detailText);
+        textStack.Spacing = 2;
+        Grid.SetColumn(textStack, 1);
+        headerGrid.Children.Add(textStack);
+
+        var chevron = Ui.FluentGlyph("\uE70D", 10.5);
+        chevron.Opacity = 0.6;
+        Grid.SetColumn(chevron, 2);
+        headerGrid.Children.Add(chevron);
+
+        var toggleBtn = new Button {
+            Content = headerGrid,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(12, 9, 12, 9),
+            MinHeight = 38,
+            CornerRadius = new CornerRadius(11),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0)
+        };
+        var headerCard = Ui.Surface(toggleBtn, "LayerFillColorAltBrush", new Thickness(0), 11);
+
+        var bodyHost = new Border { Visibility = Visibility.Collapsed };
+        var capturedSections = sections;
+        toggleBtn.Click += (_, _) => {
+            expanded = !expanded;
+            chevron.Glyph = expanded ? "\uE70E" : "\uE70D";
+            detailText.Visibility = expanded ? Visibility.Collapsed : Visibility.Visible;
+            if (expanded && !loaded) {
+                loaded = true;
+                bodyHost.Child = RenderTimelineSections(capturedSections, isRunning: false, expandAllThinking: false, maxInlineSections: 0);
+            }
+            bodyHost.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        };
+
+        var container = Ui.Stack(headerCard, bodyHost);
+        container.Spacing = 8;
+        return container;
+    }
+
+    private static string MessageFingerprint(ChatMessage message, bool isRunningHere) {
+        var sb = new System.Text.StringBuilder(160);
+        sb.Append(message.Id).Append('|').Append(message.Role).Append('|').Append(isRunningHere ? '1' : '0').Append('|');
+        sb.Append(message.Text?.Length ?? 0).Append(':').Append(message.Text?.GetHashCode(StringComparison.Ordinal) ?? 0).Append('|');
+        sb.Append(message.FinalText?.Length ?? 0).Append(':').Append(message.FinalText?.GetHashCode(StringComparison.Ordinal) ?? 0).Append('|');
+        var steps = message.Steps;
+        if (steps is { Length: > 0 }) {
+            sb.Append('S').Append(steps.Length).Append(':');
+            long totalLen = 0;
+            foreach (var st in steps) totalLen += (st.Text?.Length ?? 0) + (st.Thinking?.Length ?? 0);
+            var last = steps[^1];
+            sb.Append(totalLen).Append(':').Append(last.Index).Append(':').Append(last.Text?.GetHashCode(StringComparison.Ordinal) ?? 0).Append(':').Append(last.Thinking?.GetHashCode(StringComparison.Ordinal) ?? 0);
+        }
+        var tools = message.Tools;
+        if (tools is { Length: > 0 }) {
+            sb.Append("|T").Append(tools.Length).Append(':');
+            foreach (var t in tools) {
+                sb.Append(t.Id).Append(',').Append(t.State).Append(',').Append(t.IsError == true ? 'E' : 'O').Append(',').Append(t.Output?.Length ?? 0).Append(';');
+            }
+        }
+        var guidance = message.Guidance;
+        if (guidance is { Length: > 0 }) {
+            sb.Append("|G").Append(guidance.Length).Append(':').Append(guidance[^1].Id);
+        }
+        var attachments = message.Attachments;
+        if (attachments is { Length: > 0 }) {
+            sb.Append("|A").Append(attachments.Length).Append(':').Append(attachments[^1].Path);
+        }
+        return sb.ToString();
+    }
+
+    private UIElement BuildMessageCard(ChatMessage message, bool isRunningHere) {
+        var turn = TimelinePresentation.Build(message, isRunningHere);
+        var cleanMessageText = turn.FinalAnswer;
+        var sections = turn.Sections;
+
+        var hasAttachments = (message.Attachments?.Length ?? 0) > 0;
+        if (message.Role != "user" && cleanMessageText.Length == 0 && sections.Length == 0 && !hasAttachments && !isRunningHere) {
+            var skippedBanner = Ui.Surface(
+                Ui.Caption("上一轮对话已在生成前中断，紧接下一条消息。"),
+                "LayerFillColorAltBrush",
+                new Thickness(12, 6, 12, 6),
+                8);
+            skippedBanner.HorizontalAlignment = HorizontalAlignment.Left;
+            return skippedBanner;
+        }
+
+        var headerGrid = new Grid { ColumnSpacing = 8 };
+        headerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+
+        UIElement roleHeader;
+        if (message.Role == "user") {
+            roleHeader = Ui.SectionLabel("你");
+        } else {
+            var modeTag = Ui.Surface(
+                Ui.Caption(FileRules.PresentationLabel(work.Presentation)),
+                "LayerFillColorAltBrush",
+                new Thickness(7, 2, 7, 2),
+                6);
+            roleHeader = Ui.Inline(Ui.Logo(18), Ui.Title("AGY", 13.5), modeTag);
+        }
+        headerGrid.Children.Add(roleHeader);
+
+        var copyPayload = cleanMessageText.Length > 0
+            ? cleanMessageText
+            : string.Join("\n\n", sections.Where(s => s.Text.Length > 0).Select(s => s.Text));
+        Button? copyBtn = null;
+        copyBtn = Ui.Icon(Symbol.Copy, "复制消息", () => {
+            Copy(copyPayload);
+            if (copyBtn is null) return;
+            var check = Ui.Glyph(Symbol.Accept, 14);
+            copyBtn.Content = check;
+            _ = Task.Delay(1400).ContinueWith(_ => DispatcherQueue.TryEnqueue(() => {
+                if (copyBtn is not null) copyBtn.Content = Ui.Glyph(Symbol.Copy, 15);
+            }));
+        });
+        copyBtn.Width = 28;
+        copyBtn.Height = 28;
+        copyBtn.MinWidth = 28;
+        copyBtn.MinHeight = 28;
+        Grid.SetColumn(copyBtn, 1);
+        headerGrid.Children.Add(copyBtn);
+
+        var panel = Ui.Stack(headerGrid);
+        panel.Spacing = 10;
+        var messageLinks = new List<(string Label, string Link)>();
+
+        if (message.Role == "user") {
+            if (cleanMessageText.Length > 0) panel.Children.Add(MessageText(cleanMessageText, messageLinks));
+        } else if (work.Presentation == "原版") {
+            // 原版：按时间线交错完整展开全部思考、工具步骤、阶段进展与最终答复
+            if (sections.Length > 0) {
+                panel.Children.Add(RenderTimelineSections(sections, isRunningHere, expandAllThinking: true, maxInlineSections: 0));
+            }
+            if (cleanMessageText.Length > 0) {
+                panel.Children.Add(MessageText(cleanMessageText, messageLinks));
+            }
+            if (isRunningHere) {
+                panel.Children.Add(Ui.Inline(new ProgressRing { Width = 16, Height = 16, IsActive = true }, Ui.Caption("AGY 正在输出…")));
+            }
+        } else if (work.Presentation is "步骤摘要" or "思考与执行") {
+            // 思考与执行（两阶段交错时间线）：
+            // 1) 执行中 (isRunningHere == true)：实时按时间线交错展示 思考 -> 执行步骤（逐行工具） -> 思考 -> 执行步骤；
+            // 2) 最终结论产出后 (!isRunningHere && cleanMessageText.Length > 0)：将上方过程折叠为操作摘要条（修改了几份文件、读取/命令等），点击可展开完整交错时间线。
+            if (isRunningHere) {
+                if (sections.Length > 0) {
+                    panel.Children.Add(RenderTimelineSections(sections, isRunning: true, expandAllThinking: false, maxInlineSections: 24));
+                }
+                var statusPill = Ui.Surface(
+                    Ui.Inline(new ProgressRing { Width = 15, Height = 15, IsActive = true }, Ui.Caption("AGY 正在思考与执行…")),
+                    "LayerFillColorAltBrush",
+                    new Thickness(12, 7, 12, 7),
+                    14);
+                statusPill.HorizontalAlignment = HorizontalAlignment.Left;
+                panel.Children.Add(statusPill);
+                if (cleanMessageText.Length > 0) {
+                    panel.Children.Add(MessageText(cleanMessageText, messageLinks));
+                }
+            } else if (cleanMessageText.Length > 0) {
+                if (sections.Length > 0) {
+                    panel.Children.Add(RenderSettledProcessSummary(sections));
+                }
+                panel.Children.Add(MessageText(cleanMessageText, messageLinks));
+            } else if (sections.Length > 0) {
+                panel.Children.Add(RenderTimelineSections(sections, isRunning: false, expandAllThinking: false, maxInlineSections: 16));
+                panel.Children.Add(Ui.Caption("本轮未产生额外总结，上方已展示完整思考与执行步骤。"));
+            }
+        } else {
+            // 结论优先：顶部直接展示最终结论，中间交错的思考与执行过程收起在底部折叠面板
+            if (cleanMessageText.Length > 0) {
+                panel.Children.Add(MessageText(cleanMessageText, messageLinks));
+            } else if (isRunningHere) {
+                var toolCount = sections.Where(s => s.Kind == TimelineSectionKind.ToolGroup).Sum(s => s.Tools.Length);
+                var statusText = toolCount > 0
+                    ? $"AGY 正在执行（已完成 {toolCount} 项操作）…"
+                    : "AGY 正在思考…";
+                panel.Children.Add(Ui.Inline(new ProgressRing { Width = 16, Height = 16, IsActive = true }, Ui.Caption(statusText)));
+            }
+
+            if (sections.Length > 0) {
+                panel.Children.Add(RenderSettledProcessSummary(sections));
+            }
+        }
+
+        if (BuildGroupedArtifacts(messageLinks, message.Attachments ?? []) is { } groupedArtifacts) {
+            panel.Children.Add(groupedArtifacts);
+        }
+
+        if (message.Role == "user") {
+            var bubble = Ui.Surface(panel, "LayerFillColorAltBrush", new Thickness(16, 12, 14, 12), 14);
+            bubble.MaxWidth = 680;
+            bubble.HorizontalAlignment = HorizontalAlignment.Right;
+            return bubble;
+        }
+
+        var card = Ui.Surface(panel, "CardBackgroundFillColorDefaultBrush", new Thickness(18, 14, 16, 14), 14);
+        card.HorizontalAlignment = HorizontalAlignment.Stretch;
+        return card;
     }
 
     private void RenderMessages() {
@@ -1380,265 +1995,65 @@ internal sealed class MainWindow : Window {
         var offset = transcript.VerticalOffset;
         var tail = following;
         if (conversationBody.ActualWidth > 32) {
-            var targetW = Math.Max(280, conversationBody.ActualWidth - 16);
-            messages.Width = targetW;
-            messages.MaxWidth = targetW;
+            var targetW = Math.Min(980, Math.Max(280, conversationBody.ActualWidth - 24));
+            if (double.IsNaN(messages.Width) || Math.Abs(messages.Width - targetW) >= 1) {
+                messages.Width = targetW;
+                messages.MaxWidth = targetW;
+                messages.HorizontalAlignment = HorizontalAlignment.Center;
+            }
         }
-        messages.Children.Clear();
 
         var allMessages = work.Selected?.Messages ?? [];
+        var canPatchIncrementally = allMessages.Length > 0
+            && renderedSessionId == id
+            && renderedPresentation == work.Presentation
+            && renderedMessageCache.Count > 0
+            && renderedMessageCache.Count <= allMessages.Length
+            && messages.Children.Count == renderedMessageCache.Count;
+
+        if (!canPatchIncrementally) {
+            renderedMessageCache.Clear();
+            messages.Children.Clear();
+            renderedSessionId = id;
+            renderedPresentation = work.Presentation;
+        }
+
         for (var idx = 0; idx < allMessages.Length; idx++) {
             var message = allMessages[idx];
             var isLast = idx == allMessages.Length - 1;
             var isRunningHere = isLast && work.Selected?.Running == true && message.Role != "user";
+            var fp = MessageFingerprint(message, isRunningHere);
 
-            var cleanMessageText = FileRules.CleanText(message.Text);
-            if (message.Role != "user") {
-                var nonEmptySteps = (message.Steps ?? [])
-                    .Select(s => FileRules.CleanText(s.Text))
-                    .Where(t => t.Length > 0)
-                    .ToArray();
-                if (cleanMessageText.Length == 0 && !isRunningHere && nonEmptySteps.Length > 0) {
-                    cleanMessageText = nonEmptySteps[^1];
-                } else if (nonEmptySteps.Length >= 2 && (message.Tools?.Length ?? 0) > 0) {
-                    var lastStepText = nonEmptySteps[^1];
-                    if (cleanMessageText.Length > lastStepText.Length && cleanMessageText.EndsWith(lastStepText, StringComparison.Ordinal)) {
-                        cleanMessageText = lastStepText;
-                    }
+            if (idx < renderedMessageCache.Count) {
+                if (renderedMessageCache[idx].Fingerprint == fp) {
+                    continue;
                 }
-            }
-
-            var processItems = new List<(int Order, string Kind, string Title, string RawText, Func<UIElement> ContentFactory)>();
-            if (message.Role != "user") {
-                foreach (var step in message.Steps ?? []) {
-                    var cleanThinking = FileRules.CleanText(step.Thinking);
-                    if (cleanThinking.Length > 0) {
-                        var summary = SummarizeLine(cleanThinking, "思考分析");
-                        var capturedThinking = cleanThinking;
-                        processItems.Add((step.Index * 2, "thinking", "思考摘要 · " + summary, capturedThinking, () => MessageText(capturedThinking)));
-                    }
-                    var cleanStepText = FileRules.CleanText(step.Text);
-                    if (cleanStepText.Length > 0 && (isRunningHere || cleanStepText != cleanMessageText)) {
-                        var summary = SummarizeLine(cleanStepText, "中间进展");
-                        var capturedStep = cleanStepText;
-                        processItems.Add((step.Index * 2 + 1, "step", "阶段进展 · " + summary, capturedStep, () => MessageText(capturedStep)));
-                    }
-                }
-                foreach (var tool in message.Tools ?? []) {
-                    var order = int.TryParse(tool.Id, out var parsed) ? parsed * 2 + 1 : 9000;
-                    var title = DescribeTool(tool);
-                    var capturedTool = tool;
-                    processItems.Add((order, "tool", title, "", () => RenderToolDetails(capturedTool)));
-                }
-                foreach (var g in message.Guidance ?? []) {
-                    var cleanGuidance = FileRules.CleanText(g.Text);
-                    if (cleanGuidance.Length > 0) {
-                        var summary = SummarizeLine(cleanGuidance, "补充引导");
-                        processItems.Add((g.Index * 2 + 1, "guidance", "运行中引导 · " + summary, cleanGuidance, () => MessageText(cleanGuidance)));
-                    }
-                }
-                processItems.Sort((a, b) => a.Order.CompareTo(b.Order));
-            }
-
-            var hasAttachments = (message.Attachments?.Length ?? 0) > 0;
-            if (message.Role != "user" && cleanMessageText.Length == 0 && processItems.Count == 0 && !hasAttachments && !isRunningHere) {
-                var skippedBanner = Ui.Surface(
-                    Ui.Caption("上一轮对话已在生成前中断，紧接下一条消息。"),
-                    "LayerFillColorAltBrush",
-                    new Thickness(12, 6, 12, 6),
-                    8);
-                skippedBanner.HorizontalAlignment = HorizontalAlignment.Left;
-                messages.Children.Add(skippedBanner);
-                continue;
-            }
-
-            var headerGrid = new Grid { ColumnSpacing = 8 };
-            headerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-            headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-
-            UIElement roleHeader;
-            if (message.Role == "user") {
-                roleHeader = Ui.SectionLabel("你");
+                var updated = BuildMessageCard(message, isRunningHere);
+                renderedMessageCache[idx] = (fp, updated);
+                messages.Children[idx] = updated;
             } else {
-                var modeTag = Ui.Surface(
-                    Ui.Caption(FileRules.PresentationLabel(work.Presentation)),
-                    "LayerFillColorAltBrush",
-                    new Thickness(7, 2, 7, 2),
-                    6);
-                roleHeader = Ui.Inline(Ui.Logo(18), Ui.Title("AGY", 13.5), modeTag);
-            }
-            headerGrid.Children.Add(roleHeader);
-
-            var copyPayload = cleanMessageText.Length > 0
-                ? cleanMessageText
-                : string.Join("\n\n", processItems.Where(p => p.RawText.Length > 0).Select(p => p.RawText));
-            var copy = Ui.Icon(Symbol.Copy, "复制消息", () => Copy(copyPayload));
-            copy.Width = 28;
-            copy.Height = 28;
-            copy.MinWidth = 28;
-            copy.MinHeight = 28;
-            Grid.SetColumn(copy, 1);
-            headerGrid.Children.Add(copy);
-
-            var panel = Ui.Stack(headerGrid);
-            panel.Spacing = 10;
-            var messageLinks = new List<(string Label, string Link)>();
-
-            if (message.Role == "user") {
-                if (cleanMessageText.Length > 0) panel.Children.Add(MessageText(cleanMessageText, messageLinks));
-            } else if (work.Presentation == "原版") {
-                // 原版：完整按时间顺序展示所有思考过程、中间步骤、工具调用与最终回答
-                if (processItems.Count > 0) {
-                    var fullProcess = Ui.Stack();
-                    fullProcess.Spacing = 8;
-                    var inlineStart = processItems.Count > 10 ? processItems.Count - 6 : 0;
-                    if (inlineStart > 0) {
-                        var earlyItems = processItems.Take(inlineStart).ToArray();
-                        fullProcess.Children.Add(LazyExpander(
-                            $"展开早期 {earlyItems.Length} 个步骤（共 {processItems.Count} 步）",
-                            () => {
-                                var earlyStack = Ui.Stack();
-                                earlyStack.Spacing = 8;
-                                foreach (var early in earlyItems) earlyStack.Children.Add(RenderProcessItem(early));
-                                return earlyStack;
-                            },
-                            8));
-                    }
-                    for (var pIdx = inlineStart; pIdx < processItems.Count; pIdx++) {
-                        fullProcess.Children.Add(RenderProcessItem(processItems[pIdx]));
-                    }
-                    panel.Children.Add(fullProcess);
-                }
-                if (cleanMessageText.Length > 0) {
-                    panel.Children.Add(MessageText(cleanMessageText, messageLinks));
-                }
-                if (isRunningHere) {
-                    panel.Children.Add(Ui.Inline(new ProgressRing { Width = 16, Height = 16, IsActive = true }, Ui.Caption("AGY 正在输出…")));
-                }
-            } else if (work.Presentation == "步骤摘要") {
-                // 两阶段展示：
-                // 1) 思考/执行中 (isRunningHere == true)：直接展示思考摘要与阶段进展，并自动折叠工具调用；
-                // 2) 回答完成后 (isRunningHere == false)：将所有思考摘要、中间步骤与工具调用全部折叠为一个摘要条，仅在下方展示最终 Markdown 回答。
-                var thoughtItems = processItems.Where(p => p.Kind is "thinking" or "step").ToArray();
-                var toolItems = processItems.Where(p => p.Kind == "tool").ToArray();
-
-                UIElement BuildThoughtAndToolStack() {
-                    var combined = Ui.Stack();
-                    combined.Spacing = 8;
-                    if (thoughtItems.Length > 0) {
-                        var thoughtStack = Ui.Stack();
-                        thoughtStack.Spacing = 8;
-                        var inlineStart = thoughtItems.Length > 6 ? thoughtItems.Length - 4 : 0;
-                        if (inlineStart > 0) {
-                            var earlyThoughts = thoughtItems.Take(inlineStart).ToArray();
-                            thoughtStack.Children.Add(LazyExpander(
-                                $"展开早期 {earlyThoughts.Length} 段思考记录",
-                                () => {
-                                    var earlyStack = Ui.Stack();
-                                    earlyStack.Spacing = 8;
-                                    foreach (var early in earlyThoughts) earlyStack.Children.Add(RenderProcessItem(early));
-                                    return earlyStack;
-                                },
-                                8));
-                        }
-                        for (var tIdx = inlineStart; tIdx < thoughtItems.Length; tIdx++) {
-                            thoughtStack.Children.Add(RenderProcessItem(thoughtItems[tIdx]));
-                        }
-                        combined.Children.Add(thoughtStack);
-                    }
-                    if (toolItems.Length > 0) {
-                        combined.Children.Add(LazyExpander(
-                            $"已自动折叠 {toolItems.Length} 次工具调用与执行记录",
-                            () => {
-                                var toolStack = Ui.Stack();
-                                toolStack.Spacing = 6;
-                                for (var k = 0; k < toolItems.Length; k++) {
-                                    var toolItem = toolItems[k];
-                                    toolStack.Children.Add(LazyExpander($"{k + 1}. {toolItem.Title}", toolItem.ContentFactory, 8));
-                                }
-                                return toolStack;
-                            },
-                            8));
-                    }
-                    return combined;
-                }
-
-                if (isRunningHere) {
-                    if (thoughtItems.Length > 0 || toolItems.Length > 0) {
-                        panel.Children.Add(BuildThoughtAndToolStack());
-                    }
-                    panel.Children.Add(Ui.Inline(new ProgressRing { Width = 16, Height = 16, IsActive = true }, Ui.Caption("AGY 正在思考与执行…")));
-                    if (cleanMessageText.Length > 0 && thoughtItems.Length == 0) {
-                        panel.Children.Add(MessageText(cleanMessageText, messageLinks));
-                    }
-                } else {
-                    if (thoughtItems.Length > 0 || toolItems.Length > 0) {
-                        var summaryParts = new List<string>();
-                        if (thoughtItems.Length > 0) summaryParts.Add($"{thoughtItems.Length} 段思考摘要");
-                        if (toolItems.Length > 0) summaryParts.Add($"{toolItems.Length} 次工具调用");
-                        var foldedLabel = "已折叠思考摘要与工具调用（" + string.Join(" · ", summaryParts) + "）";
-                        panel.Children.Add(LazyExpander(foldedLabel, BuildThoughtAndToolStack, 8));
-                    }
-                    if (cleanMessageText.Length > 0) {
-                        panel.Children.Add(MessageText(cleanMessageText, messageLinks));
-                    }
-                }
-            } else {
-                // 结论优先：顶部直接展示最终结论，中间思考过程与工具调用统一收入底部折叠面板
-                if (cleanMessageText.Length > 0) {
-                    panel.Children.Add(MessageText(cleanMessageText, messageLinks));
-                } else if (isRunningHere) {
-                    var statusText = processItems.Count > 0
-                        ? $"AGY 正在执行（已完成 {processItems.Count} 步）…"
-                        : "AGY 正在思考…";
-                    panel.Children.Add(Ui.Inline(new ProgressRing { Width = 16, Height = 16, IsActive = true }, Ui.Caption(statusText)));
-                }
-
-                if (processItems.Count > 0) {
-                    var capturedItems = processItems.ToArray();
-                    panel.Children.Add(LazyExpander(
-                        $"查看思考过程与工具调用 · 共 {capturedItems.Length} 步",
-                        () => {
-                            var folded = Ui.Stack();
-                            folded.Spacing = 6;
-                            for (var sIdx = 0; sIdx < capturedItems.Length; sIdx++) {
-                                var item = capturedItems[sIdx];
-                                folded.Children.Add(LazyExpander($"步骤 {sIdx + 1}  ·  {item.Title}", item.ContentFactory, 8));
-                            }
-                            return folded;
-                        },
-                        10));
-                }
-            }
-
-            if (BuildGroupedArtifacts(messageLinks, message.Attachments ?? []) is { } groupedArtifacts) {
-                panel.Children.Add(groupedArtifacts);
-            }
-
-            if (message.Role == "user") {
-                var bubble = Ui.Surface(panel, "LayerFillColorAltBrush", new Thickness(16, 12, 14, 12), 14);
-                bubble.MaxWidth = 680;
-                bubble.HorizontalAlignment = HorizontalAlignment.Right;
-                messages.Children.Add(bubble);
-            } else {
-                var card = Ui.Surface(panel, "CardBackgroundFillColorDefaultBrush", new Thickness(18, 14, 16, 14), 14);
-                card.HorizontalAlignment = HorizontalAlignment.Stretch;
-                messages.Children.Add(card);
+                var built = BuildMessageCard(message, isRunningHere);
+                renderedMessageCache.Add((fp, built));
+                messages.Children.Add(built);
             }
         }
 
-        if (messages.Children.Count == 0 && loadingSession) {
-            var loadRow = Ui.Inline(new ProgressRing { Width = 18, Height = 18, IsActive = true }, Ui.Title("正在从服务器读取历史对话记录…", 14.5));
-            loadRow.Spacing = 10;
-            messages.Children.Add(Ui.Card(loadRow, 18, 14));
-        } else if (messages.Children.Count == 0 && work.Selected is { } emptySession) {
-            var emptyTitle = Ui.Title($"历史会话「{emptySession.DisplayName}」暂无消息记录", 15.5);
-            var emptyDesc = Ui.Caption($"此会话创建于工作区 {emptySession.Cwd}（模型：{emptySession.Model}），目前在服务器上尚未保存任何对话消息。你可以直接在下方输入框发送消息继续该会话，或使用下方操作。");
-            emptyDesc.LineHeight = 20;
-            var emptyActions = Ui.Inline(
-                Ui.Action("重新从服务器读取", Symbol.Refresh, () => SelectSessionAsync(emptySession.Id, forceRefresh: true), true),
-                Ui.Action("删除此空会话", Symbol.Delete, () => Run(() => work.DeleteAsync(emptySession))));
-            messages.Children.Add(Ui.Card(Ui.Stack(emptyTitle, emptyDesc, emptyActions), 20, 14));
+        if (allMessages.Length == 0) {
+            renderedMessageCache.Clear();
+            messages.Children.Clear();
+            if (loadingSession) {
+                var loadRow = Ui.Inline(new ProgressRing { Width = 18, Height = 18, IsActive = true }, Ui.Title("正在从服务器读取历史对话记录…", 14.5));
+                loadRow.Spacing = 10;
+                messages.Children.Add(Ui.Card(loadRow, 18, 14));
+            } else if (work.Selected is { } emptySession) {
+                var emptyTitle = Ui.Title($"历史会话「{emptySession.DisplayName}」暂无消息记录", 15.5);
+                var emptyDesc = Ui.Caption($"此会话创建于工作区 {emptySession.Cwd}（模型：{emptySession.Model}），目前在服务器上尚未保存任何对话消息。你可以直接在下方输入框发送消息继续该会话，或使用下方操作。");
+                emptyDesc.LineHeight = 20;
+                var emptyActions = Ui.Inline(
+                    Ui.Action("重新从服务器读取", Symbol.Refresh, () => SelectSessionAsync(emptySession.Id, forceRefresh: true), true),
+                    Ui.Action("删除此空会话", Symbol.Delete, () => Run(() => work.DeleteAsync(emptySession))));
+                messages.Children.Add(Ui.Card(Ui.Stack(emptyTitle, emptyDesc, emptyActions), 20, 14));
+            }
         }
 
         welcome.Visibility = messages.Children.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -1646,7 +2061,7 @@ internal sealed class MainWindow : Window {
         if (tail) {
             ScrollToBottom(true);
         } else {
-            DispatcherQueue.TryEnqueue(() => {
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () => {
                 var old = rendering;
                 rendering = true;
                 try {
@@ -2023,17 +2438,19 @@ internal sealed class MainWindow : Window {
     }
 
     private static TextBlock RenderMarkdownInlines(string raw, List<(string Label, string Link)> localLinks, double fontSize = 14, bool boldBase = false) {
-        var inlined = System.Text.RegularExpressions.Regex.Replace(
-            raw,
-            @"!?\[([^\]\n]{1,1024})\]\(([^\)\n]{1,8192})\)",
-            match => {
-                var label = match.Groups[1].Value;
-                var link = match.Groups[2].Value;
-                localLinks.Add((label, link));
-                return label;
-            },
-            System.Text.RegularExpressions.RegexOptions.None,
-            TimeSpan.FromSeconds(1));
+        string inlined;
+        try {
+            inlined = MarkdownLinkRegex.Replace(
+                raw,
+                match => {
+                    var label = match.Groups[1].Value;
+                    var link = match.Groups[2].Value;
+                    localLinks.Add((label, link));
+                    return label;
+                });
+        } catch (System.Text.RegularExpressions.RegexMatchTimeoutException) {
+            inlined = raw;
+        }
 
         var tb = new TextBlock {
             FontSize = fontSize,
@@ -2043,33 +2460,37 @@ internal sealed class MainWindow : Window {
         };
         if (boldBase) tb.FontWeight = new Windows.UI.Text.FontWeight(600);
 
-        var tokenPattern = new System.Text.RegularExpressions.Regex(@"(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)", System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromSeconds(1));
         int pos = 0;
-        foreach (System.Text.RegularExpressions.Match m in tokenPattern.Matches(inlined)) {
-            if (m.Index > pos) {
-                tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(inlined[pos..m.Index]) });
+        try {
+            foreach (System.Text.RegularExpressions.Match m in MarkdownInlineTokenRegex.Matches(inlined)) {
+                if (m.Index > pos) {
+                    tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(inlined[pos..m.Index]) });
+                }
+                var token = m.Value;
+                if (token.StartsWith('`') && token.EndsWith('`') && token.Length > 2) {
+                    tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
+                        Text = Ui.Sanitize(token[1..^1]),
+                        FontFamily = new FontFamily("Cascadia Code, Consolas, monospace"),
+                        FontWeight = new Windows.UI.Text.FontWeight(600)
+                    });
+                } else if (token.StartsWith("**") && token.EndsWith("**") && token.Length > 4) {
+                    tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
+                        Text = Ui.Sanitize(token[2..^2]),
+                        FontWeight = new Windows.UI.Text.FontWeight(700)
+                    });
+                } else if (token.StartsWith('*') && token.EndsWith('*') && token.Length > 2) {
+                    tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
+                        Text = Ui.Sanitize(token[1..^1]),
+                        FontStyle = Windows.UI.Text.FontStyle.Italic
+                    });
+                } else {
+                    tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(token) });
+                }
+                pos = m.Index + m.Length;
             }
-            var token = m.Value;
-            if (token.StartsWith('`') && token.EndsWith('`') && token.Length > 2) {
-                tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
-                    Text = Ui.Sanitize(token[1..^1]),
-                    FontFamily = new FontFamily("Cascadia Code, Consolas, monospace"),
-                    FontWeight = new Windows.UI.Text.FontWeight(600)
-                });
-            } else if (token.StartsWith("**") && token.EndsWith("**") && token.Length > 4) {
-                tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
-                    Text = Ui.Sanitize(token[2..^2]),
-                    FontWeight = new Windows.UI.Text.FontWeight(700)
-                });
-            } else if (token.StartsWith('*') && token.EndsWith('*') && token.Length > 2) {
-                tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
-                    Text = Ui.Sanitize(token[1..^1]),
-                    FontStyle = Windows.UI.Text.FontStyle.Italic
-                });
-            } else {
-                tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(token) });
-            }
-            pos = m.Index + m.Length;
+        } catch (System.Text.RegularExpressions.RegexMatchTimeoutException) {
+            tb.Inlines.Clear();
+            pos = 0;
         }
         if (pos < inlined.Length) {
             tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(inlined[pos..]) });
@@ -2191,7 +2612,16 @@ internal sealed class MainWindow : Window {
                 codeTop.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
                 codeTop.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
                 codeTop.Children.Add(Ui.SectionLabel(lang.ToUpperInvariant()));
-                var codeTools = Ui.Inline(wrap, Ui.ToolbarButton("复制代码", Symbol.Copy, "复制此代码块", () => Copy(code)));
+                Button? copyCodeBtn = null;
+                copyCodeBtn = Ui.ToolbarButton("复制代码", Symbol.Copy, "复制此代码块", () => {
+                    Copy(code);
+                    if (copyCodeBtn is null) return;
+                    copyCodeBtn.Content = Ui.Inline(Ui.Glyph(Symbol.Accept, 14), Ui.Text("已复制", 12.5));
+                    _ = Task.Delay(1400).ContinueWith(_ => DispatcherQueue.TryEnqueue(() => {
+                        if (copyCodeBtn is not null) copyCodeBtn.Content = Ui.Inline(Ui.Glyph(Symbol.Copy, 14), Ui.Text("复制代码", 12.5));
+                    }));
+                });
+                var codeTools = Ui.Inline(wrap, copyCodeBtn);
                 Grid.SetColumn(codeTools, 1);
                 codeTop.Children.Add(codeTools);
 
@@ -2280,20 +2710,20 @@ internal sealed class MainWindow : Window {
             }
 
             // 6. Lists (-, *, +, 1., - [x], - [ ])
-            var listMatch = System.Text.RegularExpressions.Regex.Match(line, @"^(\s*)([-*+]|\d+\.)\s+(.*)$");
+            var listMatch = MarkdownListLineRegex.Match(line);
             if (listMatch.Success) {
                 var listStack = Ui.Stack();
                 listStack.Spacing = 6;
                 while (i < lines.Length) {
                     var cur = lines[i];
                     if (string.IsNullOrWhiteSpace(cur)) {
-                        if (i + 1 < lines.Length && System.Text.RegularExpressions.Regex.IsMatch(lines[i + 1], @"^(\s*)([-*+]|\d+\.)\s+")) {
+                        if (i + 1 < lines.Length && MarkdownListPrefixRegex.IsMatch(lines[i + 1])) {
                             i++;
                             continue;
                         }
                         break;
                     }
-                    var m = System.Text.RegularExpressions.Regex.Match(cur, @"^(\s*)([-*+]|\d+\.)\s+(.*)$");
+                    var m = MarkdownListLineRegex.Match(cur);
                     if (!m.Success) break;
                     int indent = m.Groups[1].Value.Replace("\t", "  ").Length / 2;
                     var marker = m.Groups[2].Value;
@@ -2329,7 +2759,7 @@ internal sealed class MainWindow : Window {
                 var pLine = lines[i];
                 var pTrim = pLine.Trim();
                 if (pTrim.Length == 0 || pTrim.StartsWith("```") || pTrim.StartsWith('#') || pTrim.StartsWith('>')
-                    || System.Text.RegularExpressions.Regex.IsMatch(pLine, @"^(\s*)([-*+]|\d+\.)\s+")
+                    || MarkdownListPrefixRegex.IsMatch(pLine)
                     || (i + 1 < lines.Length && pLine.Contains('|') && ParseMarkdownTableDelimiter(lines[i + 1]) is not null)) {
                     break;
                 }
