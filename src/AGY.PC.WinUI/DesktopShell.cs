@@ -128,15 +128,14 @@ internal sealed class DesktopShell {
         Grid.SetRow(historyHeader, 2);
         paneGrid.Children.Add(historyHeader);
 
-        // Codex-style two-line thread list (title + workspace & time metadata)
+        // Clean single-line thread list (concise, calm, zero clutter)
         history.MaxHeight = double.PositiveInfinity;
         history.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         history.ItemTemplate = (DataTemplate)XamlReader.Load(
             "<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'>" +
-            "<StackPanel Padding='8,6,6,6' Spacing='2'>" +
-            "<TextBlock Text='{Binding DisplayName}' FontSize='13' FontWeight='Medium' TextWrapping='NoWrap' TextTrimming='CharacterEllipsis' ToolTipService.ToolTip='{Binding DisplayName}'/>" +
-            "<TextBlock Text='{Binding MetaLine}' FontSize='11' Opacity='0.54' TextWrapping='NoWrap' TextTrimming='CharacterEllipsis'/>" +
-            "</StackPanel></DataTemplate>");
+            "<Grid Padding='8,6,6,6'>" +
+            "<TextBlock Text='{Binding DisplayName}' FontSize='13' TextWrapping='NoWrap' TextTrimming='CharacterEllipsis' VerticalAlignment='Center' ToolTipService.ToolTip='{Binding DisplayName}'/>" +
+            "</Grid></DataTemplate>");
         Grid.SetRow(history, 3);
         paneGrid.Children.Add(history);
 

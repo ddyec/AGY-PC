@@ -63,8 +63,6 @@ internal sealed class MainWindow : Window {
     private readonly ListView history = new() { IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.Single, MaxHeight = 440 };
     private readonly TextBox historySearch = new() { PlaceholderText = "搜索历史对话…" };
     private readonly Button send, queueBtn, steerBtn, btwBtn, stop, save, latest;
-    private readonly Border runningBar;
-    private readonly TextBlock runningStatusText = Ui.Caption("AGY 正在执行…");
     private readonly FileBrowser files;
     private readonly BuildPane builds;
     private readonly StackPanel customSkillsHost = new() { Spacing = 8 }, workspaceSkillsHost = new() { Spacing = 8 };
@@ -175,26 +173,8 @@ internal sealed class MainWindow : Window {
             FlushDraft(persistImmediately: true);
             await work.BtwAsync();
         });
+        btwBtn.Visibility = Visibility.Collapsed;
         ToolTipService.SetToolTip(btwBtn, "不中断当前任务，顺便询问进度或插话提问（输入框为空时一键催报进度）");
-
-        runningStatusText.FontSize = 12;
-        runningStatusText.Opacity = 0.72;
-        runningStatusText.TextWrapping = TextWrapping.NoWrap;
-        runningStatusText.TextTrimming = TextTrimming.CharacterEllipsis;
-        var runningGrid = new Grid { ColumnSpacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
-        runningGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        runningGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        runningGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        runningGrid.Children.Add(new ProgressRing { Width = 12, Height = 12, IsActive = true, VerticalAlignment = VerticalAlignment.Center });
-        Grid.SetColumn(runningStatusText, 1);
-        runningGrid.Children.Add(runningStatusText);
-        Grid.SetColumn(btwBtn, 2);
-        runningGrid.Children.Add(btwBtn);
-        runningBar = new Border {
-            Child = runningGrid,
-            Padding = new Thickness(4, 2, 2, 4),
-            Visibility = Visibility.Collapsed
-        };
 
         save = Ui.Action("保存配置", Symbol.Accept, () => Run(SaveSettingsAsync), true);
         latest = Ui.Button("↓ 回到最新消息", () => ScrollToBottom(false), true);
@@ -723,12 +703,12 @@ internal sealed class MainWindow : Window {
         };
         toolbar.Children.Add(actionsScroll);
 
-        var submit = Ui.Inline(queueBtn, steerBtn, stop, send);
+        var submit = Ui.Inline(btwBtn, queueBtn, steerBtn, stop, send);
         submit.Spacing = 6;
         Grid.SetColumn(submit, 1);
         toolbar.Children.Add(submit);
 
-        var input = Ui.Stack(approvalScroll, pending, runningBar, queueScroll, referenceScroll, composer, toolbar);
+        var input = Ui.Stack(approvalScroll, pending, queueScroll, referenceScroll, composer, toolbar);
         input.Spacing = 6;
 
         var box = Ui.Surface(input, "CardBackgroundFillColorDefaultBrush", new Thickness(16, 12, 14, 10), 16);
@@ -890,6 +870,7 @@ internal sealed class MainWindow : Window {
 
         var panel = Ui.Stack(customCard, wsCard, builtinCard, slashCard);
         panel.Spacing = 16;
+        panel.MaxWidth = 1040;
         panel.HorizontalAlignment = HorizontalAlignment.Stretch;
         panel.Margin = new Thickness(0, 4, 12, 16);
         return new ScrollViewer {
@@ -956,6 +937,7 @@ internal sealed class MainWindow : Window {
             Ui.Pair(Ui.Card(project), Ui.Card(appearance)),
             Ui.Card(account));
         panel.Spacing = 16;
+        panel.MaxWidth = 1040;
         panel.HorizontalAlignment = HorizontalAlignment.Stretch;
         panel.Margin = new Thickness(0, 4, 12, 16);
         return new ScrollViewer {
@@ -1101,44 +1083,25 @@ internal sealed class MainWindow : Window {
         ToolTipService.SetToolTip(steerBtn, work.Status?.Capabilities.Steering == true ? "不中断当前工具执行，在下一步模型调用时无损注入引导（Ctrl+Shift+Enter）" : "打断当前运行并立即发送引导（Ctrl+Shift+Enter）");
         if (isRunning) {
             send.Visibility = Visibility.Collapsed;
+            btwBtn.Visibility = Visibility.Visible;
+            btwBtn.IsEnabled = canAct && work.Status?.Capabilities.Steering == true;
             queueBtn.Visibility = Visibility.Visible;
             queueBtn.IsEnabled = canAct && hasInput;
             steerBtn.Visibility = Visibility.Visible;
             steerBtn.IsEnabled = canAct && (hasInput || work.Queue.Count > 0);
             stop.Visibility = Visibility.Visible;
             stop.IsEnabled = !busy;
-            runningBar.Visibility = Visibility.Visible;
-            btwBtn.IsEnabled = canAct && work.Status?.Capabilities.Steering == true;
-            runningStatusText.Text = DescribeRunningActivity();
-            composer.PlaceholderText = ctrlOnly ? "运行中：按 Ctrl+Enter 排队，Ctrl+Shift+Enter 引导，或点上方 BTW 顺便问进度…" : "运行中：按 Enter 排队，Ctrl+Shift+Enter 引导，或点上方 BTW 顺便问进度…";
+            composer.PlaceholderText = ctrlOnly ? "运行中：按 Ctrl+Enter 排队，Ctrl+Shift+Enter 引导，或点「顺便问一句」…" : "运行中：按 Enter 排队，Ctrl+Shift+Enter 引导，或点「顺便问一句」…";
         } else {
             send.Visibility = Visibility.Visible;
             send.IsEnabled = canAct && (hasInput || work.Queue.Count > 0);
+            btwBtn.Visibility = Visibility.Collapsed;
             queueBtn.Visibility = Visibility.Visible;
             queueBtn.IsEnabled = canAct && hasInput;
             steerBtn.Visibility = Visibility.Collapsed;
             stop.Visibility = Visibility.Collapsed;
-            runningBar.Visibility = Visibility.Collapsed;
             composer.PlaceholderText = ctrlOnly ? "输入消息（Ctrl+Enter 发送，Enter 换行），支持 @ 引用与 Ctrl+V 粘贴截图…" : "输入消息（Enter 或 Ctrl+Enter 发送，Shift+Enter 换行），支持 @ 引用与 Ctrl+V 粘贴截图…";
         }
-    }
-
-    private string DescribeRunningActivity() {
-        var last = work.Selected?.Messages?.LastOrDefault(m => m.Role != "user");
-        if (last is null) return "AGY 正在思考与执行…";
-        var activeTool = last.Tools?.LastOrDefault(t => TimelinePresentation.DescribeTool(t).Active);
-        if (activeTool is not null) {
-            var b = TimelinePresentation.DescribeTool(activeTool);
-            return $"正在执行：{b.Combined}";
-        }
-        var lastTool = last.Tools?.LastOrDefault();
-        var stepCount = last.Steps?.Length ?? 0;
-        var toolCount = last.Tools?.Length ?? 0;
-        if (lastTool is not null) {
-            var b = TimelinePresentation.DescribeTool(lastTool);
-            return $"运行中 · 已完成 {toolCount} 项操作（最近：{b.Action}）";
-        }
-        return stepCount > 0 ? $"AGY 正在思考（第 {stepCount} 段）…" : "AGY 正在思考与执行…";
     }
 
     private void FlushDraft(bool persistImmediately = true) {
@@ -1992,48 +1955,29 @@ internal sealed class MainWindow : Window {
         headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
 
-        var icon = Ui.FluentGlyph(hasError ? "\uE7BA" : summary.FileChanges.Length > 0 ? "\uE70F" : "\uE90F", 12.5);
+        var icon = Ui.FluentGlyph(hasError ? "\uE7BA" : "\uE90F", 12);
         if (hasError) icon.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 224, 122, 0));
-        else if (summary.FileChanges.Length > 0) icon.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 16, 185, 129));
-        else icon.Opacity = 0.8;
+        else icon.Opacity = 0.72;
         headerGrid.Children.Add(icon);
 
-        var leftInfo = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-        var headline = summary.FileChanges.Length > 0
-            ? $"已修改 {summary.FileChanges.Length} 个文件"
-            : summary.Title;
-        var titleText = Ui.Text(headline, 12.5);
-        titleText.FontWeight = new Windows.UI.Text.FontWeight(600);
+        var titleText = Ui.Text(summary.Title, 12.5);
+        titleText.FontWeight = new Windows.UI.Text.FontWeight(500);
+        titleText.Opacity = hasError ? 1.0 : 0.78;
+        titleText.TextWrapping = TextWrapping.NoWrap;
+        titleText.TextTrimming = TextTrimming.CharacterEllipsis;
+        titleText.VerticalAlignment = VerticalAlignment.Center;
         if (hasError) titleText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 224, 122, 0));
-        leftInfo.Children.Add(titleText);
+        Grid.SetColumn(titleText, 1);
+        headerGrid.Children.Add(titleText);
 
-        if (summary.TotalAdded > 0 || summary.TotalRemoved > 0) {
-            leftInfo.Children.Add(RenderDiffBadge(summary.TotalAdded, summary.TotalRemoved));
-        }
-
-        if (summary.FileChanges.Length > 0) {
-            var metaParts = new List<string>();
-            if (summary.ReadCount > 0) metaParts.Add($"读取 {summary.ReadCount}");
-            if (summary.CommandCount > 0) metaParts.Add($"命令 {summary.CommandCount}");
-            if (summary.ThinkingCount > 0) metaParts.Add($"思考 {summary.ThinkingCount}");
-            if (metaParts.Count > 0) {
-                var meta = Ui.Caption("· " + string.Join(" · ", metaParts));
-                meta.FontSize = 11.5;
-                meta.VerticalAlignment = VerticalAlignment.Center;
-                leftInfo.Children.Add(meta);
-            }
-        }
-        Grid.SetColumn(leftInfo, 1);
-        headerGrid.Children.Add(leftInfo);
-
-        var toggleHint = Ui.Caption("完整过程");
+        var toggleHint = Ui.Caption("展开过程");
         toggleHint.FontSize = 11.5;
         toggleHint.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(toggleHint, 2);
         headerGrid.Children.Add(toggleHint);
 
         var chevron = Ui.FluentGlyph("\uE70D", 10);
-        chevron.Opacity = 0.6;
+        chevron.Opacity = 0.55;
         Grid.SetColumn(chevron, 3);
         headerGrid.Children.Add(chevron);
 
@@ -2041,101 +1985,20 @@ internal sealed class MainWindow : Window {
             Content = headerGrid,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(12, 8, 12, 8),
-            MinHeight = 34,
-            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(10, 6, 10, 6),
+            MinHeight = 30,
+            CornerRadius = new CornerRadius(8),
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0)
         };
-
-        var cardStack = Ui.Stack(toggleBtn);
-        cardStack.Spacing = 0;
-
-        // Codex-style compact changed-files list with green +N / red -M diff counts & click-to-inspect unified diff
-        if (summary.FileChanges.Length > 0) {
-            cardStack.Children.Add(Ui.Divider());
-            var filesList = Ui.Stack();
-            filesList.Spacing = 0;
-            foreach (var change in summary.FileChanges.Take(8)) {
-                var fileExpanded = false;
-                var fileLoaded = false;
-
-                var fGrid = new Grid { ColumnSpacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
-                fGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-                fGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-                fGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-                fGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-
-                var fIcon = Ui.FluentGlyph("\uE8A5", 12);
-                fIcon.Opacity = 0.65;
-                fGrid.Children.Add(fIcon);
-
-                var fName = Ui.Text(change.DisplayName, 12);
-                fName.FontFamily = new FontFamily("Cascadia Code, Consolas, monospace");
-                fName.TextWrapping = TextWrapping.NoWrap;
-                fName.TextTrimming = TextTrimming.CharacterEllipsis;
-                fName.VerticalAlignment = VerticalAlignment.Center;
-                Grid.SetColumn(fName, 1);
-                fGrid.Children.Add(fName);
-
-                var fDiff = RenderDiffBadge(change.Added, change.Removed);
-                Grid.SetColumn(fDiff, 2);
-                fGrid.Children.Add(fDiff);
-
-                var fChevron = Ui.FluentGlyph("\uE76C", 9.5);
-                fChevron.Opacity = 0.5;
-                Grid.SetColumn(fChevron, 3);
-                fGrid.Children.Add(fChevron);
-
-                var fBtn = new Button {
-                    Content = fGrid,
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                    Padding = new Thickness(12, 6, 12, 6),
-                    MinHeight = 30,
-                    CornerRadius = new CornerRadius(0),
-                    Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-                    BorderThickness = new Thickness(0)
-                };
-
-                var diffHost = new Border { Visibility = Visibility.Collapsed };
-                var capturedTools = change.Tools;
-                fBtn.Click += (_, _) => {
-                    fileExpanded = !fileExpanded;
-                    fChevron.Glyph = fileExpanded ? "\uE70E" : "\uE76C";
-                    if (fileExpanded && !fileLoaded) {
-                        fileLoaded = true;
-                        var merged = new List<DiffLine>();
-                        foreach (var t in capturedTools) {
-                            var (_, _, dl) = TimelinePresentation.ComputeToolDiff(t);
-                            if (dl.Length > 0) merged.AddRange(dl);
-                        }
-                        diffHost.Child = merged.Count > 0
-                            ? RenderUnifiedDiffView([.. merged])
-                            : RenderToolDetails(capturedTools[^1]);
-                    }
-                    diffHost.Visibility = fileExpanded ? Visibility.Visible : Visibility.Collapsed;
-                };
-
-                filesList.Children.Add(fBtn);
-                filesList.Children.Add(diffHost);
-            }
-            if (summary.FileChanges.Length > 8) {
-                var more = Ui.Caption($"还有 {summary.FileChanges.Length - 8} 个文件，点击上方「完整过程」查看全部");
-                more.Margin = new Thickness(12, 4, 12, 8);
-                filesList.Children.Add(more);
-            }
-            cardStack.Children.Add(filesList);
-        }
-
-        var headerCard = Ui.Surface(cardStack, "LayerFillColorAltBrush", new Thickness(0), 10);
+        var headerCard = Ui.Surface(toggleBtn, "LayerFillColorAltBrush", new Thickness(0), 9);
 
         var bodyHost = new Border { Visibility = Visibility.Collapsed };
         var capturedSections = sections;
         toggleBtn.Click += (_, _) => {
             expanded = !expanded;
             chevron.Glyph = expanded ? "\uE70E" : "\uE70D";
-            toggleHint.Text = expanded ? "收起过程" : "完整过程";
+            toggleHint.Text = expanded ? "收起过程" : "展开过程";
             if (expanded && !loaded) {
                 loaded = true;
                 bodyHost.Child = RenderTimelineSections(capturedSections, isRunning: false, expandAllThinking: false, maxInlineSections: 0);
@@ -2144,8 +2007,111 @@ internal sealed class MainWindow : Window {
         };
 
         var container = Ui.Stack(headerCard, bodyHost);
-        container.Spacing = 10;
+        container.Spacing = 8;
         return container;
+    }
+
+    private static UIElement? RenderBottomFileChangesCard(TimelineSection[] sections) {
+        var summary = TimelinePresentation.SummarizeSettled(sections);
+        if (summary.FileChanges.Length == 0) return null;
+
+        var headerGrid = new Grid { ColumnSpacing = 8, Padding = new Thickness(12, 8, 12, 8), HorizontalAlignment = HorizontalAlignment.Stretch };
+        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+
+        var icon = Ui.FluentGlyph("\uE70F", 12);
+        icon.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 16, 185, 129));
+        headerGrid.Children.Add(icon);
+
+        var label = Ui.Text($"已更改 {summary.FileChanges.Length} 个文件", 12.5);
+        label.FontWeight = new Windows.UI.Text.FontWeight(600);
+        label.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(label, 1);
+        headerGrid.Children.Add(label);
+
+        if (summary.TotalAdded > 0 || summary.TotalRemoved > 0) {
+            var totalDiff = RenderDiffBadge(summary.TotalAdded, summary.TotalRemoved);
+            Grid.SetColumn(totalDiff, 2);
+            headerGrid.Children.Add(totalDiff);
+        }
+
+        var filesList = Ui.Stack();
+        filesList.Spacing = 0;
+        foreach (var change in summary.FileChanges.Take(10)) {
+            var fileExpanded = false;
+            var fileLoaded = false;
+
+            var fGrid = new Grid { ColumnSpacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
+            fGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            fGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+            fGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            fGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+
+            var fIcon = Ui.FluentGlyph("\uE8A5", 12);
+            fIcon.Opacity = 0.62;
+            fGrid.Children.Add(fIcon);
+
+            var fName = Ui.Text(change.DisplayName, 12);
+            fName.FontFamily = new FontFamily("Cascadia Code, Consolas, monospace");
+            fName.TextWrapping = TextWrapping.NoWrap;
+            fName.TextTrimming = TextTrimming.CharacterEllipsis;
+            fName.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(fName, 1);
+            fGrid.Children.Add(fName);
+
+            var fDiff = RenderDiffBadge(change.Added, change.Removed);
+            Grid.SetColumn(fDiff, 2);
+            fGrid.Children.Add(fDiff);
+
+            var fChevron = Ui.FluentGlyph("\uE76C", 9.5);
+            fChevron.Opacity = 0.5;
+            Grid.SetColumn(fChevron, 3);
+            fGrid.Children.Add(fChevron);
+
+            var fBtn = new Button {
+                Content = fGrid,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new Thickness(12, 6, 12, 6),
+                MinHeight = 30,
+                CornerRadius = new CornerRadius(0),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                BorderThickness = new Thickness(0)
+            };
+
+            var diffHost = new Border { Visibility = Visibility.Collapsed };
+            var capturedTools = change.Tools;
+            fBtn.Click += (_, _) => {
+                fileExpanded = !fileExpanded;
+                fChevron.Glyph = fileExpanded ? "\uE70E" : "\uE76C";
+                if (fileExpanded && !fileLoaded) {
+                    fileLoaded = true;
+                    var merged = new List<DiffLine>();
+                    foreach (var t in capturedTools) {
+                        var (_, _, dl) = TimelinePresentation.ComputeToolDiff(t);
+                        if (dl.Length > 0) merged.AddRange(dl);
+                    }
+                    diffHost.Child = merged.Count > 0
+                        ? RenderUnifiedDiffView([.. merged])
+                        : RenderToolDetails(capturedTools[^1]);
+                }
+                diffHost.Visibility = fileExpanded ? Visibility.Visible : Visibility.Collapsed;
+            };
+
+            filesList.Children.Add(fBtn);
+            filesList.Children.Add(diffHost);
+        }
+
+        if (summary.FileChanges.Length > 10) {
+            var more = Ui.Caption($"另有 {summary.FileChanges.Length - 10} 个文件变更，可展开上方过程查看全部");
+            more.Margin = new Thickness(12, 4, 12, 8);
+            filesList.Children.Add(more);
+        }
+
+        var cardStack = Ui.Stack(headerGrid, Ui.Divider(), filesList);
+        cardStack.Spacing = 0;
+        return Ui.Surface(cardStack, "LayerFillColorAltBrush", new Thickness(0), 10);
     }
 
     private static string MessageFingerprint(ChatMessage message, bool isRunningHere) {
@@ -2202,6 +2168,8 @@ internal sealed class MainWindow : Window {
         UIElement roleHeader;
         if (message.Role == "user") {
             roleHeader = Ui.SectionLabel("你");
+        } else if (isRunningHere) {
+            roleHeader = Ui.Inline(Ui.Logo(17), Ui.Title("AGY", 13.5), new ProgressRing { Width = 12, Height = 12, IsActive = true });
         } else {
             roleHeader = Ui.Inline(Ui.Logo(17), Ui.Title("AGY", 13.5));
         }
@@ -2247,18 +2215,11 @@ internal sealed class MainWindow : Window {
         } else if (work.Presentation is "步骤摘要" or "思考与执行") {
             // 思考与执行（两阶段交错时间线）：
             // 1) 执行中 (isRunningHere == true)：实时按时间线交错展示 思考 -> 执行步骤（逐行工具） -> 思考 -> 执行步骤；
-            // 2) 最终结论产出后 (!isRunningHere && cleanMessageText.Length > 0)：将上方过程折叠为操作摘要条（修改了几份文件、读取/命令等），点击可展开完整交错时间线。
+            // 2) 最终结论产出后 (!isRunningHere && cleanMessageText.Length > 0)：上方折叠为精简操作摘要条，中间展示结论，下方展示 Codex 风格增减文件 Diff 列表。
             if (isRunningHere) {
                 if (sections.Length > 0) {
                     panel.Children.Add(RenderTimelineSections(sections, isRunning: true, expandAllThinking: false, maxInlineSections: 24));
                 }
-                var statusPill = Ui.Surface(
-                    Ui.Inline(new ProgressRing { Width = 15, Height = 15, IsActive = true }, Ui.Caption("AGY 正在思考与执行…")),
-                    "LayerFillColorAltBrush",
-                    new Thickness(12, 7, 12, 7),
-                    14);
-                statusPill.HorizontalAlignment = HorizontalAlignment.Left;
-                panel.Children.Add(statusPill);
                 if (cleanMessageText.Length > 0) {
                     panel.Children.Add(MessageText(cleanMessageText, messageLinks));
                 }
@@ -2286,6 +2247,10 @@ internal sealed class MainWindow : Window {
             if (sections.Length > 0) {
                 panel.Children.Add(RenderSettledProcessSummary(sections));
             }
+        }
+
+        if (!isRunningHere && message.Role != "user" && sections.Length > 0 && RenderBottomFileChangesCard(sections) is { } fileChangesCard) {
+            panel.Children.Add(fileChangesCard);
         }
 
         if (BuildGroupedArtifacts(messageLinks, message.Attachments ?? []) is { } groupedArtifacts) {
@@ -2580,29 +2545,26 @@ internal sealed class MainWindow : Window {
         CloseImageOverlay();
 
         var overlay = new Grid {
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(224, 12, 14, 18)),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(240, 10, 12, 16)),
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Stretch,
-            RowSpacing = 10,
-            Padding = new Thickness(24, 16, 24, 20)
+            VerticalAlignment = VerticalAlignment.Stretch
         };
-        overlay.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        overlay.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         Grid.SetRowSpan(overlay, 2);
         Canvas.SetZIndex(overlay, 1200);
 
         var bmp = new Microsoft.UI.Xaml.Media.Imaging.BitmapImage(new Uri(localFile));
-        var dimCaption = Ui.Caption("完整等比例显示 · 不裁切");
+        var dimCaption = Ui.Text("适应窗口", 12);
+        dimCaption.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(180, 255, 255, 255));
+        dimCaption.VerticalAlignment = VerticalAlignment.Center;
 
-        // 1. Default mode: Direct Image inside the *-sized Grid cell so WinUI 3 passes finite window bounds and fits 100% of the image without any cropping or scrollbars
         var fitImg = new Image {
             Source = bmp,
             Stretch = Stretch.Uniform,
             HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(32, 64, 32, 76)
         };
 
-        // 2. Zoom mode: Explicit pixel dimensions inside a ScrollViewer for 1:1 / zoomed inspection
         var zoomImg = new Image {
             Source = bmp,
             Stretch = Stretch.Uniform,
@@ -2617,6 +2579,7 @@ internal sealed class MainWindow : Window {
             VerticalContentAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
+            Padding = new Thickness(24, 60, 24, 72),
             Visibility = Visibility.Collapsed
         };
 
@@ -2629,14 +2592,14 @@ internal sealed class MainWindow : Window {
                 fitImg.Visibility = Visibility.Visible;
                 zoomViewer.Visibility = Visibility.Collapsed;
                 dimCaption.Text = pixelW > 0 && pixelH > 0
-                    ? $"{pixelW} × {pixelH} px  ·  适应窗口（完整显示）"
-                    : "适应窗口（完整显示）";
+                    ? $"{pixelW} × {pixelH}  ·  适应窗口"
+                    : "适应窗口";
             } else {
                 fitImg.Visibility = Visibility.Collapsed;
                 zoomViewer.Visibility = Visibility.Visible;
                 zoomImg.Width = Math.Max(64, Math.Round(pixelW * zoomScale));
                 zoomImg.Height = Math.Max(64, Math.Round(pixelH * zoomScale));
-                dimCaption.Text = $"{pixelW} × {pixelH} px  ·  缩放 {Math.Round(zoomScale * 100)}%";
+                dimCaption.Text = $"{pixelW} × {pixelH}  ·  {Math.Round(zoomScale * 100)}%";
             }
         }
 
@@ -2648,43 +2611,29 @@ internal sealed class MainWindow : Window {
             }
         };
 
-        var fitBtn = Ui.ToolbarButton("适应窗口（完整显示）", Symbol.FullScreen, "将整张图片等比例完整显示在窗口内，不裁切任何边缘", () => {
-            isFitMode = true;
-            UpdateViewMode();
-        });
-        var actualBtn = Ui.ToolbarButton("1:1 原始大小", null, "按图片原始像素 100% 显示，可滚动查看细节", () => {
-            isFitMode = false;
-            zoomScale = 1.0;
-            UpdateViewMode();
-        });
-        var zoomOutBtn = Ui.ToolbarButton("缩小 (-)", null, "缩小图片", () => {
-            isFitMode = false;
-            zoomScale = Math.Clamp(zoomScale * 0.8, 0.2, 5.0);
-            UpdateViewMode();
-        });
-        var zoomInBtn = Ui.ToolbarButton("放大 (+)", null, "放大图片", () => {
-            isFitMode = false;
-            zoomScale = Math.Clamp(zoomScale * 1.25, 0.2, 5.0);
-            UpdateViewMode();
-        });
-        var saveBtn = Ui.Action("另存为…", Symbol.Save, () => Run(() => SaveRemoteAsync(remotePath, displayName)));
-        var closeBtn = Ui.Action("关闭 (Esc)", Symbol.Cancel, CloseImageOverlay, true);
+        Button MakeLightPillBtn(string text, string tip, Action onClick) {
+            var lbl = Ui.Text(text, 12.5);
+            lbl.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(235, 255, 255, 255));
+            lbl.FontWeight = new Windows.UI.Text.FontWeight(500);
+            var b = new Button {
+                Content = lbl,
+                Height = 30,
+                MinHeight = 30,
+                Padding = new Thickness(12, 3, 12, 3),
+                CornerRadius = new CornerRadius(15),
+                BorderThickness = new Thickness(0),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent)
+            };
+            b.Click += (_, _) => onClick();
+            ToolTipService.SetToolTip(b, tip);
+            return b;
+        }
 
-        var headerBar = new Grid { ColumnSpacing = 12 };
-        headerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        headerBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var titleStack = Ui.Inline(Ui.Title(displayName, 14.5), dimCaption);
-        titleStack.Spacing = 12;
-        headerBar.Children.Add(titleStack);
-
-        var btnRow = Ui.Inline(fitBtn, actualBtn, zoomOutBtn, zoomInBtn, saveBtn, closeBtn);
-        btnRow.Spacing = 6;
-        Grid.SetColumn(btnRow, 1);
-        headerBar.Children.Add(btnRow);
-
-        var headerSurface = Ui.Surface(headerBar, "CardBackgroundFillColorDefaultBrush", new Thickness(16, 10, 14, 10), 12);
-        overlay.Children.Add(headerSurface);
+        var fitBtn = MakeLightPillBtn("适应", "适应窗口完整显示", () => { isFitMode = true; UpdateViewMode(); });
+        var actualBtn = MakeLightPillBtn("1:1", "按原始像素 100% 显示", () => { isFitMode = false; zoomScale = 1.0; UpdateViewMode(); });
+        var zoomOutBtn = MakeLightPillBtn("−", "缩小", () => { isFitMode = false; zoomScale = Math.Clamp(zoomScale * 0.8, 0.2, 5.0); UpdateViewMode(); });
+        var zoomInBtn = MakeLightPillBtn("+", "放大", () => { isFitMode = false; zoomScale = Math.Clamp(zoomScale * 1.25, 0.2, 5.0); UpdateViewMode(); });
+        var saveBtn = MakeLightPillBtn("保存", "另存为本地文件", () => Run(() => SaveRemoteAsync(remotePath, displayName)));
 
         var stageGrid = new Grid {
             HorizontalAlignment = HorizontalAlignment.Stretch,
@@ -2692,14 +2641,78 @@ internal sealed class MainWindow : Window {
             Background = new SolidColorBrush(Windows.UI.Color.FromArgb(1, 0, 0, 0))
         };
         stageGrid.Tapped += (_, e) => {
-            if (ReferenceEquals(e.OriginalSource, stageGrid)) {
-                CloseImageOverlay();
-            }
+            if (ReferenceEquals(e.OriginalSource, stageGrid)) CloseImageOverlay();
+        };
+        stageGrid.DoubleTapped += (_, _) => {
+            isFitMode = !isFitMode;
+            if (!isFitMode) zoomScale = 1.0;
+            UpdateViewMode();
+        };
+        stageGrid.PointerWheelChanged += (_, e) => {
+            var delta = e.GetCurrentPoint(stageGrid).Properties.MouseWheelDelta;
+            if (delta == 0) return;
+            isFitMode = false;
+            zoomScale = Math.Clamp(zoomScale * (delta > 0 ? 1.15 : 0.87), 0.2, 5.0);
+            UpdateViewMode();
+            e.Handled = true;
         };
         stageGrid.Children.Add(fitImg);
         stageGrid.Children.Add(zoomViewer);
-        Grid.SetRow(stageGrid, 1);
         overlay.Children.Add(stageGrid);
+
+        // Minimal translucent top chrome
+        var titleLbl = Ui.Text(displayName, 13.5);
+        titleLbl.FontWeight = new Windows.UI.Text.FontWeight(600);
+        titleLbl.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(245, 255, 255, 255));
+        titleLbl.TextWrapping = TextWrapping.NoWrap;
+        titleLbl.TextTrimming = TextTrimming.CharacterEllipsis;
+        var titleStack = Ui.Inline(titleLbl, dimCaption);
+        titleStack.Spacing = 12;
+
+        var closeGlyph = Ui.FluentGlyph("\uE711", 13);
+        closeGlyph.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(235, 255, 255, 255));
+        var closeBtn = new Button {
+            Content = closeGlyph,
+            Width = 34,
+            Height = 34,
+            MinWidth = 34,
+            MinHeight = 34,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(17),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(40, 255, 255, 255)),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(140, 30, 32, 38))
+        };
+        closeBtn.Click += (_, _) => CloseImageOverlay();
+        ToolTipService.SetToolTip(closeBtn, "关闭 (Esc)");
+
+        var topBar = new Grid {
+            Padding = new Thickness(22, 16, 22, 10),
+            VerticalAlignment = VerticalAlignment.Top,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        topBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        topBar.Children.Add(titleStack);
+        Grid.SetColumn(closeBtn, 1);
+        topBar.Children.Add(closeBtn);
+        overlay.Children.Add(topBar);
+
+        // Floating centered bottom glass pill dock
+        var dockRow = Ui.Inline(fitBtn, actualBtn, zoomOutBtn, zoomInBtn, saveBtn);
+        dockRow.Spacing = 2;
+        var bottomDock = new Border {
+            Child = dockRow,
+            Padding = new Thickness(8, 5, 8, 5),
+            CornerRadius = new CornerRadius(20),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(212, 26, 28, 34)),
+            BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(38, 255, 255, 255)),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 20)
+        };
+        overlay.Children.Add(bottomDock);
 
         activeImageOverlay = overlay;
         root.Children.Add(overlay);
@@ -3151,7 +3164,8 @@ internal sealed class MainWindow : Window {
             PrimaryButtonText = primary,
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
-            RequestedTheme = root.RequestedTheme
+            RequestedTheme = root.RequestedTheme,
+            CornerRadius = new CornerRadius(14)
         };
         if (secondary is not null) dialog.SecondaryButtonText = secondary;
         return await dialog.ShowAsync();
