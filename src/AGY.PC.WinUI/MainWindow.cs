@@ -1134,11 +1134,63 @@ internal sealed class MainWindow : Window {
 
     private void RenderQueue() {
         queuePanel.Children.Clear();
-        if (work.Queue.Count == 0) {
+        var pendingInbox = (work.Selected?.Inbox ?? [])
+            .Where(i => i.Status is "pending" or "held")
+            .ToArray();
+        if (work.Queue.Count == 0 && pendingInbox.Length == 0) {
             queueScroll.Visibility = Visibility.Collapsed;
             return;
         }
         queueScroll.Visibility = Visibility.Visible;
+
+        foreach (var inboxItem in pendingInbox) {
+            var row = new Grid { ColumnSpacing = 8 };
+            row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+
+            var isSteer = string.Equals(inboxItem.Delivery, "steer", StringComparison.OrdinalIgnoreCase);
+            var tagText = Ui.Text(inboxItem.Status == "held" ? "已暂停引导" : isSteer ? "待生效引导" : "待发送跟进", 11.5);
+            tagText.FontWeight = new Windows.UI.Text.FontWeight(600);
+            tagText.Foreground = new SolidColorBrush(inboxItem.Status == "held"
+                ? Windows.UI.Color.FromArgb(255, 224, 122, 0)
+                : Windows.UI.Color.FromArgb(255, 59, 130, 246));
+            var badge = new Border {
+                Child = tagText,
+                Padding = new Thickness(7, 2, 7, 2),
+                CornerRadius = new CornerRadius(6),
+                Background = new SolidColorBrush(inboxItem.Status == "held"
+                    ? Windows.UI.Color.FromArgb(24, 224, 122, 0)
+                    : Windows.UI.Color.FromArgb(24, 59, 130, 246)),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            row.Children.Add(badge);
+
+            var cleanPreview = FileRules.CleanText(inboxItem.Text).Replace('\r', ' ').Replace('\n', ' ');
+            var preview = Ui.Text(cleanPreview.Length > 0 ? cleanPreview : "（仅附件 / 引用）", 12.5);
+            preview.TextWrapping = TextWrapping.NoWrap;
+            preview.TextTrimming = TextTrimming.CharacterEllipsis;
+            preview.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(preview, 1);
+            row.Children.Add(preview);
+
+            var capturedInbox = inboxItem;
+            var recallBtn = Ui.ToolbarButton("移回输入框", Symbol.Undo, "撤回此条尚未生效的引导并放回输入框重新编辑", () => Run(async () => {
+                await work.RecallInboxItemAsync(capturedInbox);
+                composer.Focus(FocusState.Programmatic);
+            }));
+            recallBtn.Height = 26;
+            recallBtn.MinHeight = 26;
+            recallBtn.Padding = new Thickness(9, 2, 9, 2);
+            recallBtn.BorderThickness = new Thickness(0);
+            recallBtn.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            Grid.SetColumn(recallBtn, 2);
+            row.Children.Add(recallBtn);
+
+            queuePanel.Children.Add(Ui.Surface(row, "LayerFillColorAltBrush", new Thickness(10, 6, 8, 6), 9));
+        }
+
+        if (work.Queue.Count == 0) return;
 
         var topRow = new Grid { ColumnSpacing = 8 };
         topRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });

@@ -563,6 +563,20 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             throw;
         }
     }
+    public async Task RecallInboxItemAsync(InboxItem item) {
+        if (Selected?.Id != item.SessionID) return;
+        await VerifyProfileAsync();
+        var updated = await Api.JsonAsync<Session>($"sessions/{GatewayClient.Id(item.SessionID)}/inbox/{GatewayClient.Id(item.Id)}", HttpMethod.Delete);
+        sessionCache[updated.Id] = updated;
+        if (Selected?.Id == updated.Id && updated.Revision >= Selected.Revision) Selected = updated;
+        var current = Draft;
+        var restored = FileRules.CleanText(item.Text);
+        if (restored.Length > 0) {
+            var merged = string.IsNullOrWhiteSpace(current.Text) ? restored : restored + "\n" + current.Text;
+            UpdateDraft(merged, current.References);
+        }
+        Publish();
+    }
     public async Task SubmitPendingAsync() {
         var pending = Pending ?? throw new InvalidOperationException("没有待确认发送。");
         Save();

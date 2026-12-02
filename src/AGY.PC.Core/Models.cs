@@ -393,6 +393,10 @@ public static class TimelinePresentation {
             "ask_question" => ("向你提问", "\uE897"),
             "run_workflow" => ("运行工作流", "\uE9D5"),
             "swarm" => ("协作编队", "\uE902"),
+            "update_steps" => ("更新步骤", "\uE762"),
+            "mcp_agy-connected-devices_connected_device_inspect" => ("本机设备探测", "\uE7F4"),
+            "mcp_agy-connected-devices_connected_device_build" => ("本机构建执行", "\uE90F"),
+            _ when name.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase) => FormatMcpToolAction(name),
             _ => (name.Length > 0 ? name : "工具执行", "\uE90F")
         };
 
@@ -626,7 +630,7 @@ public static class TimelinePresentation {
     private static string ExtractToolDetail(string name, JsonElement parameters) {
         if (parameters.ValueKind != JsonValueKind.Object) return "";
 
-        if ((name == "run_command" || name == "run_workflow") && FirstNonEmpty(parameters, "toolSummary", "Description") is { } summary) {
+        if ((name == "run_command" || name == "run_workflow" || name.StartsWith("mcp_", StringComparison.OrdinalIgnoreCase)) && FirstNonEmpty(parameters, "toolSummary", "Description") is { } summary) {
             if (name == "run_command" && FirstNonEmpty(parameters, "CommandLine", "command") is { } cmd) {
                 var shortCmd = CompactCommand(cmd, 42);
                 return shortCmd.Length > 0 ? $"{Truncate(summary, 32)} ({shortCmd})" : Truncate(summary, 56);
@@ -664,7 +668,19 @@ public static class TimelinePresentation {
             return tid.Length > 0 ? $"{taskAction} · {Truncate(tid, 28)}" : taskAction;
         }
 
+        if (FirstNonEmpty(parameters, "toolSummary", "Description", "subdirectory") is { } fallbackSummary) {
+            return Truncate(fallbackSummary, 56);
+        }
+
         return "";
+    }
+
+    private static (string Action, string Glyph) FormatMcpToolAction(string rawName) {
+        var rest = rawName[4..];
+        var sep = rest.IndexOf('_');
+        var toolPart = sep >= 0 && sep + 1 < rest.Length ? rest[(sep + 1)..] : rest;
+        var readable = toolPart.Replace('_', ' ').Trim();
+        return (readable.Length > 0 ? $"MCP · {Truncate(readable, 24)}" : "MCP 工具", "\uEA86");
     }
 
     private static string? FirstNonEmpty(JsonElement obj, params string[] keys) {
