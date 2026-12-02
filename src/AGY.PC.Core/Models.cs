@@ -231,7 +231,21 @@ public sealed record TimelineSection(
 
 public sealed record TimelineTurn(TimelineSection[] Sections, string FinalAnswer);
 
-public sealed record TimelineSettledSummary(string Title, string Detail);
+public sealed record FileDiffStat(string Path, string DisplayName, int Added, int Removed, ToolCall[] Tools);
+
+public sealed record TimelineSettledSummary(
+    string Title,
+    string Detail,
+    int TotalAdded,
+    int TotalRemoved,
+    FileDiffStat[] FileChanges,
+    int ReadCount,
+    int CommandCount,
+    int SearchCount,
+    int ThinkingCount,
+    int FailedCount);
+
+public sealed record DiffLine(char Kind, string Text); // '+', '-', ' '
 
 public static class TimelinePresentation {
     private static readonly HashSet<string> CompactPathSkipParents = new(StringComparer.OrdinalIgnoreCase) {
@@ -239,6 +253,7 @@ public static class TimelinePresentation {
     };
 
     private static readonly System.Text.RegularExpressions.Regex MultiWhitespace = new(@"\s+", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex OutputDiffCountsRegex = new(@"\(\+(\d+)/-(\d+)\s+lines?\)", System.Text.RegularExpressions.RegexOptions.Compiled);
 
     public static TimelineTurn Build(ChatMessage message, bool isRunning) {
         if (message.Role == "user") {
@@ -405,10 +420,90 @@ public static class TimelinePresentation {
         return string.Join(" · ", seen) + suffix;
     }
 
+    public static (int Added, int Removed, DiffLine[] Lines) ComputeToolDiff(ToolCall tool) {
+        var name = (tool.Name ?? "").Trim();
+        var isEdit = name is "edit" or "edit_file" or "replace_file_content" or "multi_replace_file_content";
+        var isWrite = name is "write" or "write_file" or "write_to_file";
+        if (!isEdit && !isWrite) return (0, 0, []);
+
+        var diffLines = new List<DiffLine>();
+        int added = 0, removed = 0;
+
+        void AddBlock(string? oldText, string? newText) {
+            var oldLines = string.IsNullOrEmpty(oldText) ? [] : oldText.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            var newLines = string.IsNullOrEmpty(newText) ? [] : newText.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+
+            // Trim common prefix and suffix so only actual changed lines are counted and shown.
+            int prefix = 0;
+            while (prefix < oldLines.Length && prefix < newLines.Length && oldLines[prefix] == newLines[prefix]) prefix++;
+            int oldEnd = oldLines.Length - 1;
+            int newEnd = newLines.Length - 1;
+            while (oldEnd >= prefix && newEnd >= prefix && oldLines[oldEnd] == newLines[newEnd]) { oldEnd--; newEnd--; }
+
+            if (prefix > 0) diffLines.Add(new DiffLine(' ', oldLines[prefix - 1]));
+            for (var i = prefix; i <= oldEnd; i++) {
+                removed++;
+                if (diffLines.Count < 160) diffLines.Add(new DiffLine('-', oldLines[i]));
+            }
+            for (var i = prefix; i <= newEnd; i++) {
+                added++;
+                if (diffLines.Count < 160) diffLines.Add(new DiffLine('+', newLines[i]));
+            }
+            if (oldEnd + 1 < oldLines.Length && diffLines.Count < 160) diffLines.Add(new DiffLine(' ', oldLines[oldEnd + 1]));
+        }
+
+        if (tool.Parameters.ValueKind == JsonValueKind.Object) {
+            if (isWrite) {
+                var content = FirstNonEmpty(tool.Parameters, "Content", "CodeContent", "content", "text");
+                if (content is not null) {
+                    var lines = content.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+                    added += lines.Length;
+                    foreach (var line in lines.Take(120)) diffLines.Add(new DiffLine('+', line));
+                }
+            } else {
+                if (tool.Parameters.TryGetProperty("Edits", out var editsProp) && editsProp.ValueKind == JsonValueKind.Array) {
+                    foreach (var item in editsProp.EnumerateArray()) {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        var t = item.TryGetProperty("Target", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
+                        var r = item.TryGetProperty("Replacement", out var rp) && rp.ValueKind == JsonValueKind.String ? rp.GetString() : null;
+                        AddBlock(t, r);
+                    }
+                } else if (tool.Parameters.TryGetProperty("ReplacementChunks", out var chunksProp) && chunksProp.ValueKind == JsonValueKind.Array) {
+                    foreach (var item in chunksProp.EnumerateArray()) {
+                        if (item.ValueKind != JsonValueKind.Object) continue;
+                        var t = item.TryGetProperty("TargetContent", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
+                        var r = item.TryGetProperty("ReplacementContent", out var rp) && rp.ValueKind == JsonValueKind.String ? rp.GetString() : null;
+                        AddBlock(t, r);
+                    }
+                } else {
+                    var t = tool.Parameters.TryGetProperty("Target", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString()
+                        : tool.Parameters.TryGetProperty("TargetContent", out var tcp) && tcp.ValueKind == JsonValueKind.String ? tcp.GetString()
+                        : tool.Parameters.TryGetProperty("old_string", out var osp) && osp.ValueKind == JsonValueKind.String ? osp.GetString()
+                        : null;
+                    var r = tool.Parameters.TryGetProperty("Replacement", out var rp) && rp.ValueKind == JsonValueKind.String ? rp.GetString()
+                        : tool.Parameters.TryGetProperty("ReplacementContent", out var rcp) && rcp.ValueKind == JsonValueKind.String ? rcp.GetString()
+                        : tool.Parameters.TryGetProperty("new_string", out var nsp) && nsp.ValueKind == JsonValueKind.String ? nsp.GetString()
+                        : null;
+                    if (t is not null || r is not null) AddBlock(t, r);
+                }
+            }
+        }
+
+        if (added == 0 && removed == 0 && !string.IsNullOrEmpty(tool.Output)) {
+            var m = OutputDiffCountsRegex.Match(tool.Output);
+            if (m.Success) {
+                int.TryParse(m.Groups[1].Value, out added);
+                int.TryParse(m.Groups[2].Value, out removed);
+            }
+        }
+
+        return (added, removed, [.. diffLines]);
+    }
+
     public static TimelineSettledSummary SummarizeSettled(TimelineSection[] sections) {
         var thinkingCount = 0;
-        var editedFiles = new List<string>();
-        var editedSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var fileMap = new Dictionary<string, (string Path, string DisplayName, int Added, int Removed, List<ToolCall> Tools)>(StringComparer.OrdinalIgnoreCase);
+        var fileOrder = new List<string>();
         var readFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var commandCount = 0;
         var searchCount = 0;
@@ -442,8 +537,15 @@ public static class TimelinePresentation {
                     case "write_file":
                     case "write_to_file":
                         editOps++;
-                        if (!string.IsNullOrEmpty(shortName) && editedSet.Add(shortName)) {
-                            editedFiles.Add(shortName);
+                        var (a, r, _) = ComputeToolDiff(tool);
+                        var key = rawPath ?? shortName ?? $"file-{editOps}";
+                        var display = shortName ?? "未命名文件";
+                        if (fileMap.TryGetValue(key, out var existing)) {
+                            existing.Tools.Add(tool);
+                            fileMap[key] = (existing.Path, existing.DisplayName, existing.Added + a, existing.Removed + r, existing.Tools);
+                        } else {
+                            fileOrder.Add(key);
+                            fileMap[key] = (rawPath ?? display, display, a, r, [tool]);
                         }
                         break;
                     case "read":
@@ -472,13 +574,19 @@ public static class TimelinePresentation {
             }
         }
 
+        var fileChanges = fileOrder
+            .Select(k => fileMap[k])
+            .Select(x => new FileDiffStat(x.Path, x.DisplayName, x.Added, x.Removed, [.. x.Tools]))
+            .ToArray();
+        var totalAdded = fileChanges.Sum(f => f.Added);
+        var totalRemoved = fileChanges.Sum(f => f.Removed);
+
         var parts = new List<string>();
-        if (editedFiles.Count > 0) parts.Add($"修改 {editedFiles.Count} 个文件");
+        if (fileChanges.Length > 0) parts.Add($"修改 {fileChanges.Length} 个文件");
         else if (editOps > 0) parts.Add($"修改文件 {editOps} 次");
 
-        if (readFiles.Count > 0) parts.Add($"读取 {readFiles.Count} 个文件");
-        else if (readOps > 0) parts.Add($"读取 {readOps} 次");
-
+        var effectiveReads = readFiles.Count > 0 ? readFiles.Count : readOps;
+        if (effectiveReads > 0) parts.Add($"读取 {effectiveReads} 个文件");
         if (commandCount > 0) parts.Add($"执行 {commandCount} 条命令");
         if (searchCount > 0) parts.Add($"检索 {searchCount} 次");
         if (otherToolCount > 0) parts.Add($"调用 {otherToolCount} 项工具");
@@ -486,14 +594,14 @@ public static class TimelinePresentation {
         if (thinkingCount > 0) parts.Add($"{thinkingCount} 段思考");
 
         var title = parts.Count > 0
-            ? "思考与执行 · " + string.Join(" · ", parts)
-            : $"思考与执行 · 共 {sections.Length} 组过程";
+            ? string.Join(" · ", parts)
+            : $"共 {sections.Length} 组过程";
 
         string detail;
-        if (editedFiles.Count > 0) {
-            var shown = editedFiles.Take(3).ToArray();
-            var more = editedFiles.Count > shown.Length ? $" 等 {editedFiles.Count} 个文件" : "";
-            detail = "涉及文件：" + string.Join("、", shown) + more;
+        if (fileChanges.Length > 0) {
+            var shown = fileChanges.Take(3).Select(f => f.DisplayName).ToArray();
+            var more = fileChanges.Length > shown.Length ? $" 等 {fileChanges.Length} 个文件" : "";
+            detail = string.Join("、", shown) + more;
         } else if (allTools.Count > 0) {
             detail = ToolGroupPreview([.. allTools]);
         } else if (sections.FirstOrDefault(s => s.Kind == TimelineSectionKind.Thinking) is { } firstThink) {
@@ -502,7 +610,7 @@ public static class TimelinePresentation {
             detail = "点击展开完整思考与执行步骤";
         }
 
-        return new TimelineSettledSummary(title, detail);
+        return new TimelineSettledSummary(title, detail, totalAdded, totalRemoved, fileChanges, effectiveReads, commandCount, searchCount, thinkingCount, failedCount);
     }
 
     public static string Excerpt(string text, int maxChars = 360) {

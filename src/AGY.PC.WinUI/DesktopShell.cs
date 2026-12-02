@@ -40,9 +40,8 @@ internal sealed class DesktopShell {
         chatHeading.TextTrimming = TextTrimming.CharacterEllipsis;
         chatHeading.VerticalAlignment = VerticalAlignment.Center;
 
-        var paneGrid = new Grid { Padding = new Thickness(14, 16, 14, 14), RowSpacing = 10 };
+        var paneGrid = new Grid { Padding = new Thickness(12, 14, 12, 12), RowSpacing = 8 };
         foreach (var size in new[] {
-            GridLength.Auto,
             GridLength.Auto,
             GridLength.Auto,
             GridLength.Auto,
@@ -52,104 +51,81 @@ internal sealed class DesktopShell {
             paneGrid.RowDefinitions.Add(new() { Height = size });
         }
 
-        // Brand row
-        var brandRow = new Grid { Margin = new Thickness(6, 0, 4, 4), ColumnSpacing = 10 };
+        // Codex-style minimal brand header + compact New Thread button
+        var brandRow = new Grid { Margin = new Thickness(6, 0, 2, 2), ColumnSpacing = 8 };
         brandRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         brandRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         brandRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        brandRow.Children.Add(Ui.Logo(26));
-        var brandTitle = Ui.Title("AGY", 19);
+        brandRow.Children.Add(Ui.Logo(22));
+        var brandTitle = Ui.Title("AGY", 16.5);
         brandTitle.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(brandTitle, 1);
         brandRow.Children.Add(brandTitle);
-        var pcTag = Ui.Surface(Ui.Caption("PC"), "LayerFillColorAltBrush", new Thickness(7, 2, 7, 2), 6);
-        pcTag.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(pcTag, 2);
-        brandRow.Children.Add(pcTag);
+        var newThreadBtn = Ui.Icon(Symbol.Add, "新建线程 (Ctrl+N)", newChat);
+        newThreadBtn.Width = 30;
+        newThreadBtn.Height = 30;
+        newThreadBtn.MinWidth = 30;
+        newThreadBtn.MinHeight = 30;
+        Grid.SetColumn(newThreadBtn, 2);
+        brandRow.Children.Add(newThreadBtn);
         paneGrid.Children.Add(brandRow);
 
-        // Cohesive New Conversation button
-        var createContent = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch, ColumnSpacing = 10, Margin = new Thickness(4, 0, 2, 0) };
-        createContent.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        createContent.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        createContent.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        var plusIcon = Ui.FluentGlyph("\uE710", 13.5);
-        createContent.Children.Add(plusIcon);
-        var createLabel = Ui.Title("新建对话", 13.5);
-        createLabel.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(createLabel, 1);
-        createContent.Children.Add(createLabel);
-        var shortcutHint = Ui.Caption("Ctrl+N");
-        shortcutHint.FontSize = 11;
-        shortcutHint.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(shortcutHint, 2);
-        createContent.Children.Add(shortcutHint);
-
-        var create = Ui.Button("新建对话", newChat);
-        create.Content = createContent;
-        create.MinHeight = 38;
-        create.Padding = new Thickness(12, 8, 12, 8);
-        create.CornerRadius = new CornerRadius(10);
-        create.HorizontalAlignment = HorizontalAlignment.Stretch;
-        create.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        Grid.SetRow(create, 1);
-        paneGrid.Children.Add(create);
-
-        // Compact Codex-style segmented navigation strip (frees vertical space for threads)
-        var navGrid = new Grid { ColumnSpacing = 4, HorizontalAlignment = HorizontalAlignment.Stretch };
-        var navSpecs = new[] {
-            ("chat", "对话", "\uE8BD"),
-            ("files", "文件与产物", "\uE8B7"),
-            ("skills", "技能与扩展", "\uE945"),
-            ("build", "混合构建", "\uE90F"),
-            ("settings", "配置与额度", "\uE713")
-        };
-        for (var i = 0; i < navSpecs.Length; i++) {
-            navGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-            var spec = navSpecs[i];
+        // Quiet borderless vertical navigation items (Codex / Linear style — no boxed toolbar)
+        var navList = Ui.Stack();
+        navList.Spacing = 2;
+        foreach (var spec in new[] {
+            ("chat", "线程对话", "\uE8BD"),
+            ("files", "工作区文件", "\uE8B7"),
+            ("skills", "技能与指令", "\uE945"),
+            ("build", "本机混合构建", "\uE90F")
+        }) {
+            var icon = Ui.FluentGlyph(spec.Item3, 13.5);
+            var label = Ui.Text(spec.Item2, 13);
+            label.FontWeight = new() { Weight = 500 };
+            var row = Ui.Inline(icon, label);
+            row.Spacing = 10;
             var btn = new Button {
-                Content = Ui.FluentGlyph(spec.Item3, 14.5),
+                Content = row,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
-                Height = 34,
-                MinHeight = 34,
-                Padding = new Thickness(0),
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                Height = 32,
+                MinHeight = 32,
+                Padding = new Thickness(10, 4, 10, 4),
                 CornerRadius = new CornerRadius(8),
                 BorderThickness = new Thickness(0),
                 Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent)
             };
-            ToolTipService.SetToolTip(btn, spec.Item2);
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(btn, spec.Item2);
             var targetPage = spec.Item1;
             btn.Click += (_, _) => Navigate(targetPage);
-            Grid.SetColumn(btn, i);
-            navGrid.Children.Add(btn);
+            navList.Children.Add(btn);
             navButtons[targetPage] = btn;
         }
-        var navStrip = Ui.Surface(navGrid, "CardBackgroundFillColorDefaultBrush", new Thickness(4), 10);
-        Grid.SetRow(navStrip, 2);
-        paneGrid.Children.Add(navStrip);
+        Grid.SetRow(navList, 1);
+        paneGrid.Children.Add(navList);
 
-        // Recent conversations header + refresh action + clean search box
-        search.PlaceholderText = "搜索线程…";
+        // Threads header + compact search
+        search.PlaceholderText = "筛选线程…";
         Ui.StyleSearchBox(search);
-        var sectionHeaderRow = new Grid { Margin = new Thickness(4, 2, 2, 0) };
+        search.MinHeight = 30;
+        search.Padding = new Thickness(10, 4, 10, 4);
+        var sectionHeaderRow = new Grid { Margin = new Thickness(8, 4, 2, 0) };
         sectionHeaderRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         sectionHeaderRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        var sectionTitle = Ui.SectionLabel("线程");
+        var sectionTitle = Ui.SectionLabel("最近线程");
         sectionTitle.VerticalAlignment = VerticalAlignment.Center;
         sectionHeaderRow.Children.Add(sectionTitle);
         if (refreshHistory is not null) {
             var refreshBtn = Ui.Icon(Symbol.Refresh, "刷新历史会话列表", refreshHistory);
-            refreshBtn.Width = 26;
-            refreshBtn.Height = 26;
-            refreshBtn.MinWidth = 26;
-            refreshBtn.MinHeight = 26;
+            refreshBtn.Width = 24;
+            refreshBtn.Height = 24;
+            refreshBtn.MinWidth = 24;
+            refreshBtn.MinHeight = 24;
             Grid.SetColumn(refreshBtn, 1);
             sectionHeaderRow.Children.Add(refreshBtn);
         }
-        var historyHeader = Ui.Stack(sectionHeaderRow, search);
+        var historyHeader = Ui.Stack(Ui.Divider(), sectionHeaderRow, search);
         historyHeader.Spacing = 6;
-        Grid.SetRow(historyHeader, 3);
+        Grid.SetRow(historyHeader, 2);
         paneGrid.Children.Add(historyHeader);
 
         // Codex-style two-line thread list (title + workspace & time metadata)
@@ -159,39 +135,53 @@ internal sealed class DesktopShell {
             "<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'>" +
             "<StackPanel Padding='8,6,6,6' Spacing='2'>" +
             "<TextBlock Text='{Binding DisplayName}' FontSize='13' FontWeight='Medium' TextWrapping='NoWrap' TextTrimming='CharacterEllipsis' ToolTipService.ToolTip='{Binding DisplayName}'/>" +
-            "<TextBlock Text='{Binding MetaLine}' FontSize='11' Opacity='0.58' TextWrapping='NoWrap' TextTrimming='CharacterEllipsis'/>" +
+            "<TextBlock Text='{Binding MetaLine}' FontSize='11' Opacity='0.54' TextWrapping='NoWrap' TextTrimming='CharacterEllipsis'/>" +
             "</StackPanel></DataTemplate>");
-        Grid.SetRow(history, 4);
+        Grid.SetRow(history, 3);
         paneGrid.Children.Add(history);
 
-        // Connection status footer bar
+        // Minimal footer bar: status dot + connection on left, Network & Settings icons on right
         statusDot = new Border {
-            Width = 8,
-            Height = 8,
-            CornerRadius = new CornerRadius(4),
+            Width = 7,
+            Height = 7,
+            CornerRadius = new CornerRadius(3.5),
             Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(255, 34, 197, 94)),
             VerticalAlignment = VerticalAlignment.Center
         };
-        connection.FontSize = 12;
+        connection.FontSize = 11.5;
+        connection.Opacity = 0.72;
         connection.TextWrapping = TextWrapping.NoWrap;
         connection.TextTrimming = TextTrimming.CharacterEllipsis;
         var statusLeft = Ui.Inline(statusDot, connection);
-        statusLeft.Spacing = 8;
+        statusLeft.Spacing = 7;
 
-        var footerGrid = new Grid { ColumnSpacing = 8 };
+        var footerGrid = new Grid { ColumnSpacing = 4, Padding = new Thickness(6, 4, 2, 0) };
         footerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         footerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        footerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         footerGrid.Children.Add(statusLeft);
-        var quickNet = Ui.ToolbarButton("网络", Symbol.World, "配置 DNS / DoH 与网络链路", () => (openNetwork ?? (() => Navigate("settings")))());
-        quickNet.Height = 26;
-        quickNet.MinHeight = 26;
-        quickNet.Padding = new Thickness(8, 2, 8, 2);
+
+        var quickNet = Ui.Icon(Symbol.World, "配置 DNS / DoH 与网络链路", () => (openNetwork ?? (() => Navigate("settings")))());
+        quickNet.Width = 28;
+        quickNet.Height = 28;
+        quickNet.MinWidth = 28;
+        quickNet.MinHeight = 28;
         Grid.SetColumn(quickNet, 1);
         footerGrid.Children.Add(quickNet);
 
-        var footerCard = Ui.Surface(footerGrid, "CardBackgroundFillColorDefaultBrush", new Thickness(12, 7, 8, 7), 10);
-        Grid.SetRow(footerCard, 5);
-        paneGrid.Children.Add(footerCard);
+        var settingsBtn = Ui.Icon(Symbol.Setting, "配置与账号额度", () => Navigate("settings"));
+        settingsBtn.Width = 28;
+        settingsBtn.Height = 28;
+        settingsBtn.MinWidth = 28;
+        settingsBtn.MinHeight = 28;
+        Grid.SetColumn(settingsBtn, 2);
+        footerGrid.Children.Add(settingsBtn);
+        navButtons["settings"] = settingsBtn;
+
+        var footerStack = Ui.Stack(Ui.Divider(), footerGrid);
+        footerStack.Spacing = 4;
+        Grid.SetRow(footerStack, 4);
+        paneGrid.Children.Add(footerStack);
 
         var paneWrapper = (Border)XamlReader.Load("<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Background='{ThemeResource LayerFillColorDefaultBrush}' BorderBrush='{ThemeResource DividerStrokeColorDefaultBrush}' BorderThickness='0,0,1,0'/>");
         paneWrapper.Child = paneGrid;

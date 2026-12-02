@@ -336,7 +336,7 @@ static class Program {
                 null,
                 [
                     new("1","read_file","DONE",JsonSerializer.SerializeToElement(new{Path="/work/scratch/output.txt",StartLine=58,EndLine=120}),"ok",false),
-                    new("2","edit_file","DONE",JsonSerializer.SerializeToElement(new{Path="/work/scratch/generate_coord_svgs.py"}),"ok",false),
+                    new("2","edit_file","DONE",JsonSerializer.SerializeToElement(new{Path="/work/scratch/generate_coord_svgs.py",Target="a = 1\nb = 2",Replacement="a = 1\nb = 20\nc = 30"}),"ok",false),
                     new("4","run_command","DONE",JsonSerializer.SerializeToElement(new{CommandLine="python3 validate.py"}),"ok",false),
                     new("5","read_file","ACTIVE",JsonSerializer.SerializeToElement(new{Path="/work/validation/svg_report.json",StartLine=1,EndLine=300}),"",false)
                 ],
@@ -360,7 +360,7 @@ static class Program {
             Assert(activeBrief.Active&&activeBrief.Detail=="validation/svg_report.json #L1-300","active tool brief");
             var settled=TimelinePresentation.SummarizeSettled(turn.Sections);
             Assert(settled.Title.Contains("修改 1 个文件")&&settled.Title.Contains("读取 2 个文件")&&settled.Title.Contains("执行 1 条命令")&&settled.Title.Contains("2 段思考"),"settled summary counts edits/reads/commands/thinking");
-            Assert(settled.Detail.Contains("scratch/generate_coord_svgs.py"),"settled summary lists modified files");
+            Assert(settled.Detail.Contains("scratch/generate_coord_svgs.py")&&settled.TotalAdded==2&&settled.TotalRemoved==1&&settled.FileChanges.Length==1,"settled summary computes exact +added/-removed diff counts");
         });
         await Test("BTW side-question sends lossless steer progress check without stopping active turn",async()=>{
             var store=new MemoryStore();var fake=new Fake{StartRunning=true,EnableSteering=true,RunOnSubmit=true};
