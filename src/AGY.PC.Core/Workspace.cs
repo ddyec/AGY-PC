@@ -507,6 +507,62 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             throw;
         }
     }
+    public async Task BtwAsync(string? customQuestion = null) {
+        if (Pending is not null) throw new InvalidOperationException("请先核对待确认发送。");
+        if (Selected is not { Running: true } runningSession) {
+            throw new InvalidOperationException("当前没有正在运行的任务。");
+        }
+        var effectiveApproval = runningSession.ApprovalMode ?? Settings.ApprovalMode;
+        if (Status?.Capabilities.Steering != true || effectiveApproval is not ("review" or "turbo")) {
+            throw new InvalidOperationException("当前网关或审批策略暂不支持无损 BTW 顺便询问（请确认网关支持 steering 且非旧版策略）。");
+        }
+        var key = runningSession.Id;
+        var originalDraft = Draft;
+        var raw = !string.IsNullOrWhiteSpace(customQuestion) ? customQuestion.Trim() : originalDraft.Text.Trim();
+        var clearedDraft = false;
+        Reference[] refs = [];
+        if (string.IsNullOrWhiteSpace(customQuestion) && (!string.IsNullOrWhiteSpace(originalDraft.Text) || originalDraft.References.Length > 0)) {
+            refs = originalDraft.References;
+            profile.Drafts[key] = new("", []);
+            clearedDraft = true;
+            Save();
+            Publish();
+        }
+        if (raw.StartsWith("/btw", StringComparison.OrdinalIgnoreCase)) {
+            raw = raw[4..].Trim();
+        }
+        var prompt = raw.Length > 0
+            ? $"[BTW · 顺便询问（不要中断当前任务）] {raw}\n\n请先用 1-2 句话简短回答上述顺便提问，然后继续完成当前正在进行的任务。"
+            : "[BTW · 顺便询问进度（不要中断当前任务）] 请用 1-2 句话简短汇报当前做到哪一步了、接下来准备做什么，然后继续执行原任务。";
+
+        try {
+            await VerifyProfileAsync();
+            ConnectionLabel = "已发送 BTW 顺便询问（不中断当前任务）…";
+            Publish();
+            var snapshot = await Api.JsonAsync<Session>(
+                $"sessions/{GatewayClient.Id(runningSession.Id)}/messages",
+                HttpMethod.Post,
+                new {
+                    text = prompt,
+                    requestID = Guid.NewGuid().ToString(),
+                    attachments = Array.Empty<string>(),
+                    references = refs.Select(r => r.Path).ToArray(),
+                    delivery = "steer"
+                });
+            UpsertSession(snapshot);
+            Reconcile(snapshot);
+            EnsureHybridWorker(snapshot.Id);
+            if (Selected?.Id == snapshot.Id) { Selected = snapshot; StartWatch(); }
+            Publish();
+        } catch {
+            if (clearedDraft && Pending is null) {
+                profile.Drafts[key] = originalDraft;
+                Save();
+                Publish();
+            }
+            throw;
+        }
+    }
     public async Task SubmitPendingAsync() {
         var pending = Pending ?? throw new InvalidOperationException("没有待确认发送。");
         Save();
@@ -702,7 +758,47 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         var ct = hybridWatch.Token;
         var api = client;
         var expectedProfile = Status.AccountProfile;
+        _ = Task.Run(() => CleanupStaleLocalStorage(excludeWorkDir: null));
         _ = Task.Run(() => RunHybridLoopAsync(api, expectedProfile, ct), ct);
+    }
+
+    private static void CleanupStaleLocalStorage(string? excludeWorkDir) {
+        try {
+            var baseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AGY-PC");
+            var workspacesDir = Path.Combine(baseDir, "Workspaces");
+            if (Directory.Exists(workspacesDir)) {
+                foreach (var dir in Directory.GetDirectories(workspacesDir, "AI-*")) {
+                    if (excludeWorkDir is not null && string.Equals(dir, excludeWorkDir, StringComparison.OrdinalIgnoreCase)) continue;
+                    try { Directory.Delete(dir, true); } catch { }
+                }
+            }
+            var cacheDir = Path.Combine(baseDir, "ImageCache");
+            if (Directory.Exists(cacheDir)) {
+                var files = new DirectoryInfo(cacheDir).GetFiles().OrderByDescending(f => f.LastWriteTimeUtc).ToArray();
+                long total = 0;
+                foreach (var f in files) {
+                    total += f.Length;
+                    if (total > 100L * 1024 * 1024) {
+                        try { f.Delete(); } catch { }
+                    }
+                }
+            }
+            var diagDir = Path.Combine(baseDir, "Diagnostics");
+            if (Directory.Exists(diagDir)) {
+                foreach (var old in new DirectoryInfo(diagDir).GetDirectories().OrderByDescending(d => d.LastWriteTimeUtc).Skip(5)) {
+                    try { old.Delete(true); } catch { }
+                }
+            }
+            var pasteDir = Path.Combine(Path.GetTempPath(), "AGY-PC-Paste");
+            if (Directory.Exists(pasteDir)) {
+                var cutoff = DateTime.UtcNow.AddHours(-24);
+                foreach (var f in new DirectoryInfo(pasteDir).GetFiles()) {
+                    if (f.LastWriteTimeUtc < cutoff) {
+                        try { f.Delete(); } catch { }
+                    }
+                }
+            }
+        } catch { }
     }
     private async Task RunHybridLoopAsync(GatewayClient api, string expectedProfile, CancellationToken ct) {
         try {
@@ -767,9 +863,9 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             }
         }, pulseCts.Token);
 
+        var workDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AGY-PC", "Workspaces", "AI-" + job.Id);
         try {
             var tempZip = Path.Combine(Path.GetTempPath(), $"agy-ai-snap-{job.Id}.zip");
-            var workDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AGY-PC", "Workspaces", "AI-" + job.Id);
             try {
                 await api.DownloadAsync(job.SessionID, job.Subdirectory, tempZip, pulseCts.Token, snapshot: true, buildId: job.Id, lease: lease);
                 if (Directory.Exists(workDir)) Directory.Delete(workDir, true);
@@ -850,6 +946,7 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         } finally {
             pulseCts.Cancel();
             try { await pulseTask; } catch { }
+            try { if (Directory.Exists(workDir)) Directory.Delete(workDir, true); } catch { }
             HybridExecuting = false;
             Publish();
         }

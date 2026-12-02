@@ -29,8 +29,8 @@ jobs:
       - name: Upload Prebuilt Windows Package Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AGY-PC-2.0.0-beta.13-win-x64
-          path: dist/AGY-PC-2.0.0-beta.13-win-x64.zip
+          name: AGY-PC-2.0.0-beta.14-win-x64
+          path: dist/AGY-PC-2.0.0-beta.14-win-x64.zip
           if-no-files-found: error
 
       - name: Attach Prebuilt Windows Package to GitHub Release
@@ -38,10 +38,10 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $zip = "dist/AGY-PC-2.0.0-beta.13-win-x64.zip"
+          $zip = "dist/AGY-PC-2.0.0-beta.14-win-x64.zip"
           if (Test-Path $zip) {
-            gh release upload v2.0.0-beta.13 $zip --clobber 2>$null
+            gh release upload v2.0.0-beta.14 $zip --clobber 2>$null
             if ($LASTEXITCODE -ne 0) {
-              Write-Host "Release v2.0.0-beta.13 not created yet or upload skipped."
+              Write-Host "Release v2.0.0-beta.14 not created yet or upload skipped."
             }
           }

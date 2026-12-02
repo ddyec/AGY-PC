@@ -21,8 +21,8 @@ internal sealed class MainWindow : Window {
     private readonly ScrollViewer approvalScroll = new() { MaxHeight = 180, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
         referenceScroll = new() { MaxHeight = 128, VerticalScrollBarVisibility = ScrollBarVisibility.Auto },
         queueScroll = new() { MaxHeight = 156, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-    private readonly Button quickModel = new() { MinHeight = 32, Height = 32, Padding = new Thickness(10, 4, 10, 4), CornerRadius = new CornerRadius(8) };
-    private readonly Button quickPresentation = new() { MinHeight = 32, Height = 32, Padding = new Thickness(10, 4, 10, 4), CornerRadius = new CornerRadius(8) };
+    private readonly Button quickModel = new() { MinHeight = 30, Height = 30, Padding = new Thickness(9, 3, 9, 3), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
+    private readonly Button quickPresentation = new() { MinHeight = 30, Height = 30, Padding = new Thickness(9, 3, 9, 3), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
     private UIElement welcome = null!;
     private UIElement? activeImageOverlay;
     private string historySignature = "", effortFamily = "", dismissedNoticeKey = "";
@@ -37,7 +37,7 @@ internal sealed class MainWindow : Window {
         Padding = new Thickness(2, 2, 2, 8),
         PlaceholderText = "输入消息，输入 @ 引用文件，或按 Ctrl+V 直接粘贴图片/截图…"
     };
-    private readonly StackPanel messages = new() { Spacing = 18, HorizontalAlignment = HorizontalAlignment.Stretch },
+    private readonly StackPanel messages = new() { Spacing = 22, HorizontalAlignment = HorizontalAlignment.Stretch },
         references = new() { Orientation = Orientation.Horizontal, Spacing = 6 },
         approvals = new() { Spacing = 8 },
         pending = new() { Spacing = 8 },
@@ -62,7 +62,9 @@ internal sealed class MainWindow : Window {
     private readonly ProgressRing progress = new() { IsActive = false, Width = 20, Height = 20 };
     private readonly ListView history = new() { IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.Single, MaxHeight = 440 };
     private readonly TextBox historySearch = new() { PlaceholderText = "搜索历史对话…" };
-    private readonly Button send, queueBtn, steerBtn, stop, save, latest;
+    private readonly Button send, queueBtn, steerBtn, btwBtn, stop, save, latest;
+    private readonly Border runningBar;
+    private readonly TextBlock runningStatusText = Ui.Caption("AGY 正在执行…");
     private readonly FileBrowser files;
     private readonly BuildPane builds;
     private readonly StackPanel customSkillsHost = new() { Spacing = 8 }, workspaceSkillsHost = new() { Spacing = 8 };
@@ -141,6 +143,29 @@ internal sealed class MainWindow : Window {
         ToolTipService.SetToolTip(steerBtn, "立即打断当前生成，直接按新输入的方向继续引导对话（Ctrl+Shift+Enter）");
 
         stop = Ui.ToolbarButton("停止", Symbol.Stop, "停止当前生成", () => Run(work.StopAsync));
+        btwBtn = Ui.ToolbarButton("BTW 问进度", Symbol.Message, "不中断当前任务，顺便询问进度或插话提问（输入框为空时一键催报进度）", () => Run(async () => {
+            FlushDraft(persistImmediately: true);
+            await work.BtwAsync();
+        }));
+        btwBtn.Height = 28;
+        btwBtn.MinHeight = 28;
+        btwBtn.Padding = new Thickness(10, 3, 10, 3);
+
+        runningStatusText.FontSize = 12;
+        runningStatusText.TextWrapping = TextWrapping.NoWrap;
+        runningStatusText.TextTrimming = TextTrimming.CharacterEllipsis;
+        var runningGrid = new Grid { ColumnSpacing = 10, HorizontalAlignment = HorizontalAlignment.Stretch };
+        runningGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        runningGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        runningGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        runningGrid.Children.Add(new ProgressRing { Width = 14, Height = 14, IsActive = true, VerticalAlignment = VerticalAlignment.Center });
+        Grid.SetColumn(runningStatusText, 1);
+        runningGrid.Children.Add(runningStatusText);
+        Grid.SetColumn(btwBtn, 2);
+        runningGrid.Children.Add(btwBtn);
+        runningBar = Ui.Surface(runningGrid, "LayerFillColorAltBrush", new Thickness(12, 6, 8, 6), 10);
+        runningBar.Visibility = Visibility.Collapsed;
+
         save = Ui.Action("保存配置", Symbol.Accept, () => Run(SaveSettingsAsync), true);
         latest = Ui.Button("↓ 回到最新消息", () => ScrollToBottom(false), true);
         latest.HorizontalAlignment = HorizontalAlignment.Center;
@@ -242,7 +267,14 @@ internal sealed class MainWindow : Window {
                         Run(async () => { FlushDraft(); following = true; await work.SendAsync(); });
                         break;
                     case ComposerKeyAction.Enqueue:
-                        Run(async () => { FlushDraft(); following = true; await work.EnqueueAsync(); });
+                        Run(async () => {
+                            FlushDraft(persistImmediately: true);
+                            following = true;
+                            if (work.Draft.Text.TrimStart().StartsWith("/btw", StringComparison.OrdinalIgnoreCase) && work.Status?.Capabilities.Steering == true)
+                                await work.BtwAsync();
+                            else
+                                await work.EnqueueAsync();
+                        });
                         break;
                     case ComposerKeyAction.Steer:
                         Run(async () => { FlushDraft(); following = true; await work.SteerNowAsync(); });
@@ -609,12 +641,51 @@ internal sealed class MainWindow : Window {
 
         quickModel.MaxWidth = 260;
 
-        var attachBtn = Ui.ToolbarButton("附件", Symbol.Attach, "上传文件到当前对话", () => Run(UploadAsync));
-        var pasteBtn = Ui.ToolbarButton("粘贴图片", Symbol.Paste, "从剪贴板直接粘贴截图或文件（Ctrl+V）", () => Run(() => PasteClipboardAsync(Clipboard.GetContent(), true)));
-        var mentionBtn = Ui.ToolbarButton("@ 引用", null, "引用工作区文件、文件夹或指定路径", () => Run(MentionAsync));
-        var skillsBtn = Ui.ToolbarButton("/ 技能与指令", null, "选择斜杠工作流或 Skills", () => Run(SkillsPickerAsync));
-        var actions = Ui.Inline(attachBtn, pasteBtn, mentionBtn, skillsBtn, quickModel, quickPresentation);
-        actions.Spacing = 6;
+        var plusMenu = new MenuFlyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.TopEdgeAlignedLeft };
+        var uploadItem = new MenuFlyoutItem { Text = "上传本地文件", Icon = new SymbolIcon(Symbol.Attach) };
+        uploadItem.Click += (_, _) => Run(UploadAsync);
+        var pasteItem = new MenuFlyoutItem { Text = "粘贴剪贴板图片 / 文件 (Ctrl+V)", Icon = new SymbolIcon(Symbol.Paste) };
+        pasteItem.Click += (_, _) => Run(() => PasteClipboardAsync(Clipboard.GetContent(), true));
+        var mentionItem = new MenuFlyoutItem { Text = "@ 引用工作区文件或目录", Icon = new SymbolIcon(Symbol.Folder) };
+        mentionItem.Click += (_, _) => Run(MentionAsync);
+        var skillsItem = new MenuFlyoutItem { Text = "/ 技能与斜杠工作流", Icon = new SymbolIcon(Symbol.Setting) };
+        skillsItem.Click += (_, _) => Run(SkillsPickerAsync);
+        plusMenu.Items.Add(uploadItem);
+        plusMenu.Items.Add(pasteItem);
+        plusMenu.Items.Add(new MenuFlyoutSeparator());
+        plusMenu.Items.Add(mentionItem);
+        plusMenu.Items.Add(skillsItem);
+
+        var plusBtn = new Button {
+            Content = Ui.FluentGlyph("\uE710", 13.5),
+            Width = 30,
+            Height = 30,
+            MinWidth = 30,
+            MinHeight = 30,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Flyout = plusMenu
+        };
+        ToolTipService.SetToolTip(plusBtn, "添加附件、粘贴截图、@ 引用或 / 技能");
+
+        var mentionBtn = Ui.ToolbarButton("@", null, "引用工作区文件、文件夹或指定路径", () => Run(MentionAsync));
+        mentionBtn.BorderThickness = new Thickness(0);
+        mentionBtn.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        mentionBtn.Height = 30;
+        mentionBtn.MinHeight = 30;
+        mentionBtn.Padding = new Thickness(8, 3, 8, 3);
+
+        var skillsBtn = Ui.ToolbarButton("/", null, "选择斜杠工作流或 Skills", () => Run(SkillsPickerAsync));
+        skillsBtn.BorderThickness = new Thickness(0);
+        skillsBtn.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        skillsBtn.Height = 30;
+        skillsBtn.MinHeight = 30;
+        skillsBtn.Padding = new Thickness(8, 3, 8, 3);
+
+        var actions = Ui.Inline(plusBtn, mentionBtn, skillsBtn, quickModel, quickPresentation);
+        actions.Spacing = 2;
         var actionsScroll = new ScrollViewer {
             Content = actions,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -627,7 +698,7 @@ internal sealed class MainWindow : Window {
         Grid.SetColumn(submit, 1);
         toolbar.Children.Add(submit);
 
-        var input = Ui.Stack(approvalScroll, pending, queueScroll, referenceScroll, composer, toolbar);
+        var input = Ui.Stack(approvalScroll, pending, runningBar, queueScroll, referenceScroll, composer, toolbar);
         input.Spacing = 6;
 
         var box = Ui.Surface(input, "CardBackgroundFillColorDefaultBrush", new Thickness(16, 12, 14, 10), 16);
@@ -1006,7 +1077,10 @@ internal sealed class MainWindow : Window {
             steerBtn.IsEnabled = canAct && (hasInput || work.Queue.Count > 0);
             stop.Visibility = Visibility.Visible;
             stop.IsEnabled = !busy;
-            composer.PlaceholderText = ctrlOnly ? "任务运行中，按 Ctrl+Enter 排队跟进，Ctrl+Shift+Enter 立即引导…" : "任务运行中，按 Enter 排队跟进，Shift+Enter 换行，Ctrl+Shift+Enter 立即引导…";
+            runningBar.Visibility = Visibility.Visible;
+            btwBtn.IsEnabled = canAct && work.Status?.Capabilities.Steering == true;
+            runningStatusText.Text = DescribeRunningActivity();
+            composer.PlaceholderText = ctrlOnly ? "运行中：按 Ctrl+Enter 排队，Ctrl+Shift+Enter 引导，或点上方 BTW 顺便问进度…" : "运行中：按 Enter 排队，Ctrl+Shift+Enter 引导，或点上方 BTW 顺便问进度…";
         } else {
             send.Visibility = Visibility.Visible;
             send.IsEnabled = canAct && (hasInput || work.Queue.Count > 0);
@@ -1014,8 +1088,27 @@ internal sealed class MainWindow : Window {
             queueBtn.IsEnabled = canAct && hasInput;
             steerBtn.Visibility = Visibility.Collapsed;
             stop.Visibility = Visibility.Collapsed;
+            runningBar.Visibility = Visibility.Collapsed;
             composer.PlaceholderText = ctrlOnly ? "输入消息（Ctrl+Enter 发送，Enter 换行），支持 @ 引用与 Ctrl+V 粘贴截图…" : "输入消息（Enter 或 Ctrl+Enter 发送，Shift+Enter 换行），支持 @ 引用与 Ctrl+V 粘贴截图…";
         }
+    }
+
+    private string DescribeRunningActivity() {
+        var last = work.Selected?.Messages?.LastOrDefault(m => m.Role != "user");
+        if (last is null) return "AGY 正在思考与执行…";
+        var activeTool = last.Tools?.LastOrDefault(t => TimelinePresentation.DescribeTool(t).Active);
+        if (activeTool is not null) {
+            var b = TimelinePresentation.DescribeTool(activeTool);
+            return $"正在执行：{b.Combined}";
+        }
+        var lastTool = last.Tools?.LastOrDefault();
+        var stepCount = last.Steps?.Length ?? 0;
+        var toolCount = last.Tools?.Length ?? 0;
+        if (lastTool is not null) {
+            var b = TimelinePresentation.DescribeTool(lastTool);
+            return $"运行中 · 已完成 {toolCount} 项操作（最近：{b.Action}）";
+        }
+        return stepCount > 0 ? $"AGY 正在思考（第 {stepCount} 段）…" : "AGY 正在思考与执行…";
     }
 
     private void FlushDraft(bool persistImmediately = true) {
@@ -1139,6 +1232,9 @@ internal sealed class MainWindow : Window {
             heading.Text = work.Selected?.DisplayName ?? "新对话";
             ToolTipService.SetToolTip(heading, heading.Text);
             shell.SetProject(work.Connected ? Ui.Tail(work.Settings.Workspace) : "工作区");
+            var approvalTag = work.Settings.ApprovalMode == "turbo" ? "Turbo" : "逐项审批";
+            var modeTag = work.Settings.Mode switch { "accept-edits" => "直接实施", "auto" => "Auto", _ => "先做计划" };
+            shell.SetPolicy($"{approvalTag} · {modeTag}");
 
             var matchedFamily = work.Families.FirstOrDefault(f => f.Id == work.Settings.Model);
             var familyName = matchedFamily?.Name ?? (string.IsNullOrWhiteSpace(work.Settings.Model) ? "选择模型" : work.Settings.Model);
@@ -1440,22 +1536,23 @@ internal sealed class MainWindow : Window {
         }
 
         var stack = Ui.Stack(headerGrid, bodyHost);
-        stack.Spacing = 8;
+        stack.Spacing = 6;
 
         var accentBar = new Border {
-            Width = 3,
-            CornerRadius = new CornerRadius(1.5),
-            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(165, 147, 112, 219)),
-            VerticalAlignment = VerticalAlignment.Stretch
+            Width = 2,
+            CornerRadius = new CornerRadius(1),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(140, 147, 112, 219)),
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Margin = new Thickness(4, 2, 0, 2)
         };
-        var layout = new Grid { ColumnSpacing = 12 };
+        var layout = new Grid { ColumnSpacing = 12, Padding = new Thickness(0, 2, 0, 2) };
         layout.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         layout.Children.Add(accentBar);
         Grid.SetColumn(stack, 1);
         layout.Children.Add(stack);
 
-        return Ui.Surface(layout, "LayerFillColorAltBrush", new Thickness(12, 11, 14, 11), 12);
+        return layout;
     }
 
     private UIElement RenderStepCard(string text, bool initiallyExpanded) {
@@ -1602,19 +1699,17 @@ internal sealed class MainWindow : Window {
             Content = rowGrid,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(11, 7, 11, 7),
-            MinHeight = 32,
-            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(8, 5, 8, 5),
+            MinHeight = 28,
+            CornerRadius = new CornerRadius(7),
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0)
         };
 
-        var detailDivider = Ui.Divider();
-        detailDivider.Opacity = 0.45;
-        var detailHost = new Border { Padding = new Thickness(11, 8, 11, 10) };
-        var detailPanel = Ui.Stack(detailDivider, detailHost);
-        detailPanel.Spacing = 0;
-        detailPanel.Visibility = Visibility.Collapsed;
+        var detailHost = new Border();
+        var detailSurface = Ui.Surface(detailHost, "LayerFillColorAltBrush", new Thickness(12, 9, 12, 10), 8);
+        detailSurface.Margin = new Thickness(22, 4, 0, 6);
+        detailSurface.Visibility = Visibility.Collapsed;
 
         var capturedTool = tool;
         headerBtn.Click += (_, _) => {
@@ -1624,12 +1719,12 @@ internal sealed class MainWindow : Window {
                 loaded = true;
                 detailHost.Child = RenderToolDetails(capturedTool);
             }
-            detailPanel.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+            detailSurface.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
         };
 
-        var container = Ui.Stack(headerBtn, detailPanel);
+        var container = Ui.Stack(headerBtn, detailSurface);
         container.Spacing = 0;
-        return Ui.Surface(container, "CardBackgroundFillColorDefaultBrush", new Thickness(0), 9);
+        return container;
     }
 
     private static UIElement RenderToolGroup(TimelineSection section, bool defaultExpanded) {
@@ -1682,17 +1777,31 @@ internal sealed class MainWindow : Window {
             Content = headerGrid,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(12, 8, 12, 8),
-            MinHeight = 34,
-            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(8, 5, 8, 5),
+            MinHeight = 30,
+            CornerRadius = new CornerRadius(8),
             Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
             BorderThickness = new Thickness(0)
         };
-        var headerPill = Ui.Surface(toggleBtn, "LayerFillColorAltBrush", new Thickness(0), 10);
 
         var rowsStack = Ui.Stack();
-        rowsStack.Spacing = 6;
-        rowsStack.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+        rowsStack.Spacing = 2;
+        rowsStack.Margin = new Thickness(6, 0, 0, 0);
+
+        var railBar = new Border {
+            Width = 1.5,
+            CornerRadius = new CornerRadius(1),
+            Background = new SolidColorBrush(Windows.UI.Color.FromArgb(64, 128, 128, 128)),
+            VerticalAlignment = VerticalAlignment.Stretch,
+            Margin = new Thickness(12, 2, 0, 2)
+        };
+        var rowsFrame = new Grid { ColumnSpacing = 4 };
+        rowsFrame.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        rowsFrame.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        rowsFrame.Children.Add(railBar);
+        Grid.SetColumn(rowsStack, 1);
+        rowsFrame.Children.Add(rowsStack);
+        rowsFrame.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
 
         void PopulateRows() {
             foreach (var tool in tools) {
@@ -1709,11 +1818,11 @@ internal sealed class MainWindow : Window {
                 loaded = true;
                 PopulateRows();
             }
-            rowsStack.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
+            rowsFrame.Visibility = expanded ? Visibility.Visible : Visibility.Collapsed;
         };
 
-        var groupStack = Ui.Stack(headerPill, rowsStack);
-        groupStack.Spacing = 6;
+        var groupStack = Ui.Stack(toggleBtn, rowsFrame);
+        groupStack.Spacing = 2;
         return groupStack;
     }
 
@@ -1883,12 +1992,7 @@ internal sealed class MainWindow : Window {
         if (message.Role == "user") {
             roleHeader = Ui.SectionLabel("你");
         } else {
-            var modeTag = Ui.Surface(
-                Ui.Caption(FileRules.PresentationLabel(work.Presentation)),
-                "LayerFillColorAltBrush",
-                new Thickness(7, 2, 7, 2),
-                6);
-            roleHeader = Ui.Inline(Ui.Logo(18), Ui.Title("AGY", 13.5), modeTag);
+            roleHeader = Ui.Inline(Ui.Logo(17), Ui.Title("AGY", 13.5));
         }
         headerGrid.Children.Add(roleHeader);
 
@@ -1978,15 +2082,19 @@ internal sealed class MainWindow : Window {
         }
 
         if (message.Role == "user") {
-            var bubble = Ui.Surface(panel, "LayerFillColorAltBrush", new Thickness(16, 12, 14, 12), 14);
-            bubble.MaxWidth = 680;
+            var bubble = Ui.Surface(panel, "LayerFillColorAltBrush", new Thickness(16, 11, 14, 11), 14, bordered: false);
+            bubble.MaxWidth = 720;
             bubble.HorizontalAlignment = HorizontalAlignment.Right;
             return bubble;
         }
 
-        var card = Ui.Surface(panel, "CardBackgroundFillColorDefaultBrush", new Thickness(18, 14, 16, 14), 14);
-        card.HorizontalAlignment = HorizontalAlignment.Stretch;
-        return card;
+        // Codex-style borderless editorial assistant stream (no nested box clutter)
+        var assistantFlow = new Border {
+            Padding = new Thickness(4, 2, 4, 6),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Child = panel
+        };
+        return assistantFlow;
     }
 
     private void RenderMessages() {
@@ -2429,7 +2537,11 @@ internal sealed class MainWindow : Window {
                 encoder.SetSoftwareBitmap(softBmp);
                 await encoder.FlushAsync();
             }
-            await work.UploadAsync(outFile.Path, true);
+            try {
+                await work.UploadAsync(outFile.Path, true);
+            } finally {
+                try { if (File.Exists(outFile.Path)) File.Delete(outFile.Path); } catch { }
+            }
             return;
         }
         if (forceImageOrFile) {
@@ -2601,31 +2713,51 @@ internal sealed class MainWindow : Window {
                     FontFamily = new FontFamily("Cascadia Code, Consolas, monospace"),
                     FontSize = 12.5,
                     MaxHeight = 420,
-                    CornerRadius = new CornerRadius(8)
+                    Padding = new Thickness(12, 10, 12, 10)
                 };
+                Ui.CleanEditableBox(box);
                 ScrollViewer.SetHorizontalScrollBarVisibility(box, ScrollBarVisibility.Auto);
-                var wrap = new CheckBox { Content = "自动换行", FontSize = 12, MinWidth = 0, IsChecked = true };
-                wrap.Checked += (_, _) => box.TextWrapping = TextWrapping.Wrap;
-                wrap.Unchecked += (_, _) => box.TextWrapping = TextWrapping.NoWrap;
+                var wrapped = true;
+                Button? wrapBtn = null;
+                wrapBtn = Ui.ToolbarButton("换行", null, "切换自动换行 / 横向滚动", () => {
+                    wrapped = !wrapped;
+                    box.TextWrapping = wrapped ? TextWrapping.Wrap : TextWrapping.NoWrap;
+                    if (wrapBtn is not null) wrapBtn.Content = Ui.Text(wrapped ? "换行" : "滚动", 12);
+                });
+                wrapBtn.BorderThickness = new Thickness(0);
+                wrapBtn.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+                wrapBtn.Height = 26;
+                wrapBtn.MinHeight = 26;
+                wrapBtn.Padding = new Thickness(8, 2, 8, 2);
 
-                var codeTop = new Grid { ColumnSpacing = 8 };
+                var codeTop = new Grid { ColumnSpacing = 8, Padding = new Thickness(12, 6, 8, 6) };
                 codeTop.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
                 codeTop.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-                codeTop.Children.Add(Ui.SectionLabel(lang.ToUpperInvariant()));
+                var langLabel = Ui.SectionLabel(lang.ToUpperInvariant());
+                langLabel.VerticalAlignment = VerticalAlignment.Center;
+                codeTop.Children.Add(langLabel);
                 Button? copyCodeBtn = null;
-                copyCodeBtn = Ui.ToolbarButton("复制代码", Symbol.Copy, "复制此代码块", () => {
+                copyCodeBtn = Ui.ToolbarButton("复制", Symbol.Copy, "复制此代码块", () => {
                     Copy(code);
                     if (copyCodeBtn is null) return;
-                    copyCodeBtn.Content = Ui.Inline(Ui.Glyph(Symbol.Accept, 14), Ui.Text("已复制", 12.5));
+                    copyCodeBtn.Content = Ui.Inline(Ui.Glyph(Symbol.Accept, 13), Ui.Text("已复制", 12));
                     _ = Task.Delay(1400).ContinueWith(_ => DispatcherQueue.TryEnqueue(() => {
-                        if (copyCodeBtn is not null) copyCodeBtn.Content = Ui.Inline(Ui.Glyph(Symbol.Copy, 14), Ui.Text("复制代码", 12.5));
+                        if (copyCodeBtn is not null) copyCodeBtn.Content = Ui.Inline(Ui.Glyph(Symbol.Copy, 13), Ui.Text("复制", 12));
                     }));
                 });
-                var codeTools = Ui.Inline(wrap, copyCodeBtn);
+                copyCodeBtn.BorderThickness = new Thickness(0);
+                copyCodeBtn.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+                copyCodeBtn.Height = 26;
+                copyCodeBtn.MinHeight = 26;
+                copyCodeBtn.Padding = new Thickness(8, 2, 8, 2);
+                var codeTools = Ui.Inline(wrapBtn, copyCodeBtn);
+                codeTools.Spacing = 2;
                 Grid.SetColumn(codeTools, 1);
                 codeTop.Children.Add(codeTools);
 
-                var codeCard = Ui.Surface(Ui.Stack(codeTop, box), "LayerFillColorDefaultBrush", new Thickness(12, 10, 12, 12), 10);
+                var codeStack = Ui.Stack(codeTop, Ui.Divider(), box);
+                codeStack.Spacing = 0;
+                var codeCard = Ui.Surface(codeStack, "LayerFillColorAltBrush", new Thickness(0), 10);
                 panel.Children.Add(codeCard);
                 continue;
             }

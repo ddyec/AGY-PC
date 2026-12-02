@@ -35,6 +35,20 @@ public sealed record Approval(string Id, string SessionID, string Tool, JsonElem
 public sealed record Session(string Id, string Name, string Cwd, string Model, string Mode, double Modified, bool Running,
     string ConversationID, string Error, int Revision, ChatMessage[]? Messages, string? BaseModel, string? Effort, string? ApprovalMode, Approval[]? Approvals, InboxItem[]? Inbox = null) {
     public string DisplayName => FileRules.CleanText(Name) is { Length: > 0 } cleaned ? cleaned : "新会话";
+    public string WorkspaceTail => (Cwd ?? "").Split('/', StringSplitOptions.RemoveEmptyEntries).LastOrDefault() ?? "工作区";
+    public string MetaLine {
+        get {
+            if (Running) return $"{WorkspaceTail} · 运行中";
+            if (Modified <= 0) return WorkspaceTail;
+            var age = DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds((long)Modified);
+            var when = age.TotalMinutes < 1 ? "刚刚"
+                : age.TotalHours < 1 ? $"{(int)age.TotalMinutes} 分钟前"
+                : age.TotalDays < 1 ? $"{(int)age.TotalHours} 小时前"
+                : age.TotalDays < 7 ? $"{(int)age.TotalDays} 天前"
+                : DateTimeOffset.FromUnixTimeSeconds((long)Modified).ToLocalTime().ToString("MM-dd");
+            return $"{WorkspaceTail} · {when}";
+        }
+    }
     public override string ToString() => DisplayName;
 }
 public sealed record FileEntry(string Name, string Path, bool Directory, long Size, double Modified) {
@@ -118,6 +132,7 @@ public static class AgyCatalog {
         new("slash-learn", "/learn · 沉淀项目经验", "官方斜杠工作流", "将本次调试经验、排错规律或工程规范沉淀为可复用的技能与规则。", "/learn "),
         new("slash-browser", "/browser · 浏览器与网页交互", "官方斜杠工作流", "使用浏览器检索在线文档、抓取网页或交互测试 Web 应用。", "/browser "),
         new("slash-schedule", "/schedule · 定时与周期任务", "官方斜杠工作流", "设置一次性延时任务或 Cron 周期性自动检查任务。", "/schedule "),
+        new("slash-btw", "/btw · 运行中顺便问进度", "官方斜杠工作流", "不中断当前正在执行的任务，顺便催报进度或提出简短插话问题。", "/btw "),
         new("slash-compact", "/compact · 压缩上下文", "官方斜杠工作流", "智能总结并压缩当前长对话历史，释放模型上下文窗口。", "/compact")
     ];
 

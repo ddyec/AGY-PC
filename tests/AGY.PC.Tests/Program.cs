@@ -362,6 +362,16 @@ static class Program {
             Assert(settled.Title.Contains("修改 1 个文件")&&settled.Title.Contains("读取 2 个文件")&&settled.Title.Contains("执行 1 条命令")&&settled.Title.Contains("2 段思考"),"settled summary counts edits/reads/commands/thinking");
             Assert(settled.Detail.Contains("scratch/generate_coord_svgs.py"),"settled summary lists modified files");
         });
+        await Test("BTW side-question sends lossless steer progress check without stopping active turn",async()=>{
+            var store=new MemoryStore();var fake=new Fake{StartRunning=true,EnableSteering=true,RunOnSubmit=true};
+            using var work=new Workspace(store,_=>new(Creds,fake));
+            await work.ConnectAsync(Creds);await work.SelectAsync(Sid);
+            await work.BtwAsync();
+            Assert(fake.Stops==0&&fake.Submissions==1&&fake.LastDelivery=="steer","one-click BTW sends lossless steer without stopping");
+            work.UpdateDraft("/btw 现在改了几个文件？");
+            await work.BtwAsync();
+            Assert(fake.Stops==0&&fake.Submissions==2&&fake.LastDelivery=="steer"&&work.Draft.Text=="","custom /btw clears draft and sends lossless steer");
+        });
         Console.WriteLine($"{passed} meaningful checks passed.");
     }
     sealed class DnsFake:HttpMessageHandler {

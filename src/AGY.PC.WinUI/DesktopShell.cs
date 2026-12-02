@@ -14,15 +14,13 @@ internal sealed class DesktopShell {
         IsPaneOpen = true
     };
     internal Grid Pages { get; } = new();
-    private readonly ListView destinations = new() {
-        SelectionMode = ListViewSelectionMode.Single,
-        IsItemClickEnabled = true
-    };
+    private readonly Dictionary<string, Button> navButtons = new(StringComparer.Ordinal);
     private readonly TextBlock location = Ui.Text("工作区", 12.5);
-    private readonly TextBlock pageName = Ui.Title("对话", 16);
+    private readonly TextBlock policyText = Ui.Caption("逐项审批");
+    private readonly TextBlock pageName = Ui.Title("对话", 15.5);
     private readonly TextBlock chatHeading;
     private readonly Border statusDot;
-    private bool changing, narrow;
+    private bool narrow;
     internal string Page { get; private set; } = "chat";
     internal event Action<string>? Navigated;
 
@@ -97,41 +95,47 @@ internal sealed class DesktopShell {
         Grid.SetRow(create, 1);
         paneGrid.Children.Add(create);
 
-        // Primary navigation destinations with unified Fluent icon badges and breathing room from selection indicator
-        foreach (var item in new[] {
+        // Compact Codex-style segmented navigation strip (frees vertical space for threads)
+        var navGrid = new Grid { ColumnSpacing = 4, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var navSpecs = new[] {
             ("chat", "对话", "\uE8BD"),
             ("files", "文件与产物", "\uE8B7"),
             ("skills", "技能与扩展", "\uE945"),
             ("build", "混合构建", "\uE90F"),
             ("settings", "配置与额度", "\uE713")
-        }) {
-            var badge = Ui.NavIconBadge(item.Item3, 26, 13.5);
-            var label = Ui.Text(item.Item2, 13.5);
-            label.FontWeight = new() { Weight = 500 };
-            var row = Ui.Inline(badge, label);
-            row.Spacing = 10;
-            row.Margin = new Thickness(6, 0, 2, 0);
-            destinations.Items.Add(new ListViewItem {
-                Content = row,
-                Tag = item.Item1,
-                MinHeight = 38,
-                Padding = new Thickness(8, 5, 10, 5),
+        };
+        for (var i = 0; i < navSpecs.Length; i++) {
+            navGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+            var spec = navSpecs[i];
+            var btn = new Button {
+                Content = Ui.FluentGlyph(spec.Item3, 14.5),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Height = 34,
+                MinHeight = 34,
+                Padding = new Thickness(0),
                 CornerRadius = new CornerRadius(8),
-                HorizontalContentAlignment = HorizontalAlignment.Stretch
-            });
+                BorderThickness = new Thickness(0),
+                Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent)
+            };
+            ToolTipService.SetToolTip(btn, spec.Item2);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(btn, spec.Item2);
+            var targetPage = spec.Item1;
+            btn.Click += (_, _) => Navigate(targetPage);
+            Grid.SetColumn(btn, i);
+            navGrid.Children.Add(btn);
+            navButtons[targetPage] = btn;
         }
-        Grid.SetRow(destinations, 2);
-        paneGrid.Children.Add(destinations);
+        var navStrip = Ui.Surface(navGrid, "CardBackgroundFillColorDefaultBrush", new Thickness(4), 10);
+        Grid.SetRow(navStrip, 2);
+        paneGrid.Children.Add(navStrip);
 
         // Recent conversations header + refresh action + clean search box
-        search.PlaceholderText = "搜索历史对话…";
+        search.PlaceholderText = "搜索线程…";
         Ui.StyleSearchBox(search);
-        var divider = Ui.Divider();
-        divider.Margin = new Thickness(4, 2, 4, 4);
-        var sectionHeaderRow = new Grid { Margin = new Thickness(6, 0, 2, 0) };
+        var sectionHeaderRow = new Grid { Margin = new Thickness(4, 2, 2, 0) };
         sectionHeaderRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         sectionHeaderRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        var sectionTitle = Ui.SectionLabel("最近对话");
+        var sectionTitle = Ui.SectionLabel("线程");
         sectionTitle.VerticalAlignment = VerticalAlignment.Center;
         sectionHeaderRow.Children.Add(sectionTitle);
         if (refreshHistory is not null) {
@@ -143,19 +147,20 @@ internal sealed class DesktopShell {
             Grid.SetColumn(refreshBtn, 1);
             sectionHeaderRow.Children.Add(refreshBtn);
         }
-        var historyHeader = Ui.Stack(divider, sectionHeaderRow, search);
+        var historyHeader = Ui.Stack(sectionHeaderRow, search);
         historyHeader.Spacing = 6;
         Grid.SetRow(historyHeader, 3);
         paneGrid.Children.Add(historyHeader);
 
-        // Session list (clean layout without redundant bullet dot colliding with selection bar)
+        // Codex-style two-line thread list (title + workspace & time metadata)
         history.MaxHeight = double.PositiveInfinity;
         history.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         history.ItemTemplate = (DataTemplate)XamlReader.Load(
             "<DataTemplate xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'>" +
-            "<Grid Padding='8,6,6,6'>" +
-            "<TextBlock Text='{Binding DisplayName}' FontSize='13' TextWrapping='NoWrap' TextTrimming='CharacterEllipsis' VerticalAlignment='Center' ToolTipService.ToolTip='{Binding DisplayName}'/>" +
-            "</Grid></DataTemplate>");
+            "<StackPanel Padding='8,6,6,6' Spacing='2'>" +
+            "<TextBlock Text='{Binding DisplayName}' FontSize='13' FontWeight='Medium' TextWrapping='NoWrap' TextTrimming='CharacterEllipsis' ToolTipService.ToolTip='{Binding DisplayName}'/>" +
+            "<TextBlock Text='{Binding MetaLine}' FontSize='11' Opacity='0.58' TextWrapping='NoWrap' TextTrimming='CharacterEllipsis'/>" +
+            "</StackPanel></DataTemplate>");
         Grid.SetRow(history, 4);
         paneGrid.Children.Add(history);
 
@@ -211,16 +216,29 @@ internal sealed class DesktopShell {
         Grid.SetColumn(titleStack, 1);
         top.Children.Add(titleStack);
 
+        policyText.FontSize = 11.5;
+        policyText.TextWrapping = TextWrapping.NoWrap;
+        var policyBtn = Ui.Button("策略", () => Navigate("settings"));
+        policyBtn.Content = policyText;
+        policyBtn.MinHeight = 30;
+        policyBtn.Height = 30;
+        policyBtn.Padding = new Thickness(10, 3, 10, 3);
+        policyBtn.CornerRadius = new CornerRadius(8);
+        ToolTipService.SetToolTip(policyBtn, "点击配置审批策略与执行方式");
+
         location.FontWeight = new() { Weight = 500 };
         var projectBtn = Ui.Button("项目", chooseProject);
         projectBtn.Content = Ui.Inline(Ui.Glyph(Symbol.Folder, 14), location);
-        projectBtn.MinHeight = 32;
-        projectBtn.Height = 32;
-        projectBtn.Padding = new Thickness(11, 5, 11, 5);
+        projectBtn.MinHeight = 30;
+        projectBtn.Height = 30;
+        projectBtn.Padding = new Thickness(10, 4, 10, 4);
         projectBtn.CornerRadius = new CornerRadius(8);
         ToolTipService.SetToolTip(projectBtn, "切换当前服务器工作区项目");
-        Grid.SetColumn(projectBtn, 2);
-        top.Children.Add(projectBtn);
+
+        var topRight = Ui.Inline(policyBtn, projectBtn);
+        topRight.Spacing = 8;
+        Grid.SetColumn(topRight, 2);
+        top.Children.Add(topRight);
 
         content.Children.Add(top);
 
@@ -228,22 +246,20 @@ internal sealed class DesktopShell {
         Grid.SetRow(topDivider, 1);
         content.Children.Add(topDivider);
 
-        Pages.Margin = new Thickness(24, 12, 24, 16);
+        Pages.Margin = new Thickness(20, 8, 20, 14);
         Grid.SetRow(Pages, 2);
         content.Children.Add(Pages);
         View.Content = content;
-
-        destinations.SelectionChanged += (_, _) => {
-            if (!changing && destinations.SelectedItem is ListViewItem item)
-                Navigate(item.Tag as string ?? "chat");
-        };
     }
 
     internal void Navigate(string page) {
         Page = page;
-        changing = true;
-        destinations.SelectedItem = destinations.Items.Cast<ListViewItem>().FirstOrDefault(i => i.Tag as string == page);
-        changing = false;
+        var activeBg = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(34, 59, 130, 246));
+        var clearBg = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        foreach (var (key, btn) in navButtons) {
+            btn.Background = key == page ? activeBg : clearBg;
+            btn.Opacity = key == page ? 1.0 : 0.68;
+        }
         var isChat = page == "chat";
         chatHeading.Visibility = isChat ? Visibility.Visible : Visibility.Collapsed;
         pageName.Visibility = isChat ? Visibility.Collapsed : Visibility.Visible;
@@ -256,6 +272,10 @@ internal sealed class DesktopShell {
         };
         if (narrow) View.IsPaneOpen = false;
         Navigated?.Invoke(page);
+    }
+
+    internal void SetPolicy(string text) {
+        if (policyText.Text != text) policyText.Text = text;
     }
 
     internal void SetProject(string project) {
