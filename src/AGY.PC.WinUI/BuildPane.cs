@@ -163,13 +163,13 @@ internal sealed class BuildPane {
             Ui.Card(commandSection),
             output);
         panel.Spacing = 16;
-        panel.MaxWidth = 1040;
         panel.HorizontalAlignment = HorizontalAlignment.Stretch;
         panel.Margin = new Thickness(0, 4, 12, 16);
         View = new() {
             Content = panel,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         };
 

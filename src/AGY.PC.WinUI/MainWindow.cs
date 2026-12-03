@@ -939,13 +939,13 @@ internal sealed class MainWindow : Window {
 
         var panel = Ui.Stack(customCard, wsCard, builtinCard, slashCard);
         panel.Spacing = 16;
-        panel.MaxWidth = 1040;
         panel.HorizontalAlignment = HorizontalAlignment.Stretch;
         panel.Margin = new Thickness(0, 4, 12, 16);
         return new ScrollViewer {
             Content = panel,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         };
     }
@@ -987,7 +987,8 @@ internal sealed class MainWindow : Window {
 
         var appearance = Ui.Stack(
             Ui.Title("界面外观与输入交互", 16),
-            Ui.Pair(theme, presentation),
+            theme,
+            presentation,
             sendShortcut,
             Ui.Action("打开技能与扩展（Skills / 斜杠指令）", Symbol.Setting, () => shell.Navigate("skills")));
         appearance.Spacing = 12;
@@ -1006,13 +1007,13 @@ internal sealed class MainWindow : Window {
             Ui.Pair(Ui.Card(project), Ui.Card(appearance)),
             Ui.Card(account));
         panel.Spacing = 16;
-        panel.MaxWidth = 1040;
         panel.HorizontalAlignment = HorizontalAlignment.Stretch;
         panel.Margin = new Thickness(0, 4, 12, 16);
         return new ScrollViewer {
             Content = panel,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         };
     }
