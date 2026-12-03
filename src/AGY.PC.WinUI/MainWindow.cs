@@ -240,6 +240,7 @@ internal sealed class MainWindow : Window {
                 e.Handled = true;
             }
         };
+        ConfigureComposerContextMenu();
         composer.TextCompositionStarted += (_, e) => imeComposing = e.Length > 0;
         composer.TextCompositionChanged += (_, e) => imeComposing = e.Length > 0;
         composer.TextCompositionEnded += (_, _) => imeComposing = false;
@@ -454,6 +455,74 @@ internal sealed class MainWindow : Window {
             syncingFlyout = false;
         };
         quickModel.Flyout = flyout;
+    }
+
+    private void ConfigureComposerContextMenu() {
+        var menu = new MenuFlyout();
+        var cutItem = new MenuFlyoutItem { Text = "剪切", Icon = new SymbolIcon(Symbol.Cut) };
+        cutItem.Click += (_, _) => {
+            if (composer.SelectionLength <= 0) return;
+            Copy(composer.SelectedText);
+            var start = composer.SelectionStart;
+            composer.Text = composer.Text.Remove(start, composer.SelectionLength);
+            composer.SelectionStart = start;
+            composer.SelectionLength = 0;
+        };
+        var copyItem = new MenuFlyoutItem { Text = "复制", Icon = new SymbolIcon(Symbol.Copy) };
+        copyItem.Click += (_, _) => {
+            if (composer.SelectionLength > 0) Copy(composer.SelectedText);
+        };
+        var pasteItem = new MenuFlyoutItem { Text = "粘贴", Icon = new SymbolIcon(Symbol.Paste) };
+        pasteItem.Click += (_, _) => {
+            if (TryHandleClipboardAttachmentPaste()) return;
+            Run(async () => {
+                var content = Clipboard.GetContent();
+                if (!content.Contains(StandardDataFormats.Text)) return;
+                var pasted = await content.GetTextAsync();
+                if (string.IsNullOrEmpty(pasted)) return;
+                var start = composer.SelectionStart;
+                var len = composer.SelectionLength;
+                var current = composer.Text ?? "";
+                if (start < 0 || start > current.Length) start = current.Length;
+                if (len < 0 || start + len > current.Length) len = 0;
+                composer.Text = current.Remove(start, len).Insert(start, pasted);
+                composer.SelectionStart = start + pasted.Length;
+                composer.SelectionLength = 0;
+                FlushDraft(persistImmediately: false);
+                UpdateSendState();
+            });
+        };
+        var selectAllItem = new MenuFlyoutItem { Text = "全选", Icon = new SymbolIcon(Symbol.SelectAll) };
+        selectAllItem.Click += (_, _) => composer.SelectAll();
+        var mentionItem = new MenuFlyoutItem { Text = "@ 引用工作区文件", Icon = new SymbolIcon(Symbol.Folder) };
+        mentionItem.Click += (_, _) => Run(MentionAsync);
+        var clearItem = new MenuFlyoutItem { Text = "清空输入", Icon = new SymbolIcon(Symbol.Delete) };
+        clearItem.Click += (_, _) => {
+            composer.Text = "";
+            FlushDraft(persistImmediately: false);
+            UpdateSendState();
+        };
+
+        menu.Items.Add(cutItem);
+        menu.Items.Add(copyItem);
+        menu.Items.Add(pasteItem);
+        menu.Items.Add(selectAllItem);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(mentionItem);
+        menu.Items.Add(clearItem);
+
+        menu.Opening += (_, _) => {
+            var hasSel = composer.SelectionLength > 0;
+            var hasText = !string.IsNullOrEmpty(composer.Text);
+            cutItem.IsEnabled = !composer.IsReadOnly && hasSel;
+            copyItem.IsEnabled = hasSel;
+            pasteItem.IsEnabled = !composer.IsReadOnly;
+            selectAllItem.IsEnabled = hasText;
+            clearItem.IsEnabled = !composer.IsReadOnly && hasText;
+            mentionItem.IsEnabled = work.Connected && !busy && work.Pending is null;
+        };
+
+        composer.ContextFlyout = menu;
     }
 
     private void ConfigureQuickPresentationButton() {
@@ -1481,20 +1550,20 @@ internal sealed class MainWindow : Window {
         if (work.Connected && work.SavedConnection is { } saved) await work.ConnectAsync(saved);
     }
 
-    private static StackPanel RenderDiffBadge(int added, int removed) {
+    private static StackPanel RenderDiffBadge(int added, int removed, bool alwaysShowBoth = false, double fontSize = 12) {
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        if (added > 0) {
-            var addText = Ui.Text($"+{added}", 11.5);
+        if (alwaysShowBoth || added > 0) {
+            var addText = Ui.Text($"+{added}", fontSize);
             addText.FontFamily = new FontFamily("Cascadia Code, Consolas, monospace");
-            addText.FontWeight = new Windows.UI.Text.FontWeight(600);
-            addText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 16, 185, 129));
+            addText.FontWeight = new Windows.UI.Text.FontWeight(500);
+            addText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 22, 163, 74));
             row.Children.Add(addText);
         }
-        if (removed > 0) {
-            var remText = Ui.Text($"-{removed}", 11.5);
+        if (alwaysShowBoth || removed > 0) {
+            var remText = Ui.Text($"-{removed}", fontSize);
             remText.FontFamily = new FontFamily("Cascadia Code, Consolas, monospace");
-            remText.FontWeight = new Windows.UI.Text.FontWeight(600);
-            remText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 239, 68, 68));
+            remText.FontWeight = new Windows.UI.Text.FontWeight(500);
+            remText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 220, 38, 38));
             row.Children.Add(remText);
         }
         return row;
@@ -2063,70 +2132,120 @@ internal sealed class MainWindow : Window {
         return container;
     }
 
+    private static (string DirPrefix, string FileName) SplitDisplayPath(string rawPath, string fallback) {
+        var normalized = (rawPath ?? "").Replace('\\', '/').Trim();
+        if (normalized.Length == 0) normalized = fallback;
+        // Strip leading workspace mount prefixes like /home/ubuntu/test/ so relative path is crisp
+        var parts = normalized.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 0) return ("", fallback);
+        var fileName = parts[^1];
+        if (parts.Length == 1) return ("", fileName);
+        var takeDirs = parts.Length > 4 ? parts[^4..^1] : parts[..^1];
+        return (string.Join('/', takeDirs) + "/", fileName);
+    }
+
     private static UIElement? RenderBottomFileChangesCard(TimelineSection[] sections) {
         var summary = TimelinePresentation.SummarizeSettled(sections);
         if (summary.FileChanges.Length == 0) return null;
 
-        var headerGrid = new Grid { ColumnSpacing = 8, Padding = new Thickness(12, 8, 12, 8), HorizontalAlignment = HorizontalAlignment.Stretch };
+        // Header row matching reference: [±] icon badge | "已编辑 N 个文件" + "+X -Y" | [查看变更] pill button
+        var headerGrid = new Grid { ColumnSpacing = 12, Padding = new Thickness(14, 12, 14, 12), HorizontalAlignment = HorizontalAlignment.Stretch };
         headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         headerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         headerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
 
-        var icon = Ui.FluentGlyph("\uE70F", 12);
-        icon.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 16, 185, 129));
-        headerGrid.Children.Add(icon);
+        var plusMinus = Ui.Text("±", 13);
+        plusMinus.FontWeight = new Windows.UI.Text.FontWeight(600);
+        plusMinus.HorizontalAlignment = HorizontalAlignment.Center;
+        plusMinus.VerticalAlignment = VerticalAlignment.Center;
+        plusMinus.Opacity = 0.78;
+        var innerSquare = new Border {
+            Width = 18,
+            Height = 18,
+            CornerRadius = new CornerRadius(4),
+            BorderThickness = new Thickness(1.3),
+            BorderBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(140, 128, 128, 128)),
+            Child = plusMinus,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var iconBadge = Ui.Surface(innerSquare, "LayerFillColorAltBrush", new Thickness(0), 9, bordered: false);
+        iconBadge.Width = 36;
+        iconBadge.Height = 36;
+        iconBadge.VerticalAlignment = VerticalAlignment.Center;
+        headerGrid.Children.Add(iconBadge);
 
-        var label = Ui.Text($"已更改 {summary.FileChanges.Length} 个文件", 12.5);
-        label.FontWeight = new Windows.UI.Text.FontWeight(600);
-        label.VerticalAlignment = VerticalAlignment.Center;
-        Grid.SetColumn(label, 1);
-        headerGrid.Children.Add(label);
+        var titleText = Ui.Text($"已编辑 {summary.FileChanges.Length} 个文件", 14);
+        titleText.FontWeight = new Windows.UI.Text.FontWeight(600);
+        var totalDiff = RenderDiffBadge(summary.TotalAdded, summary.TotalRemoved, alwaysShowBoth: true, fontSize: 12.5);
+        var titleStack = Ui.Stack(titleText, totalDiff);
+        titleStack.Spacing = 2;
+        titleStack.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(titleStack, 1);
+        headerGrid.Children.Add(titleStack);
 
-        if (summary.TotalAdded > 0 || summary.TotalRemoved > 0) {
-            var totalDiff = RenderDiffBadge(summary.TotalAdded, summary.TotalRemoved);
-            Grid.SetColumn(totalDiff, 2);
-            headerGrid.Children.Add(totalDiff);
-        }
+        var allExpanded = false;
+        var rowTogglers = new List<Action<bool>>();
+
+        var viewChangesLabel = Ui.Text("查看变更", 12.5);
+        viewChangesLabel.FontWeight = new Windows.UI.Text.FontWeight(500);
+        var viewChangesBtn = new Button {
+            Content = viewChangesLabel,
+            Height = 32,
+            MinHeight = 32,
+            Padding = new Thickness(14, 4, 14, 4),
+            CornerRadius = new CornerRadius(16),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        viewChangesBtn.Click += (_, _) => {
+            allExpanded = !allExpanded;
+            viewChangesLabel.Text = allExpanded ? "收起变更" : "查看变更";
+            foreach (var toggle in rowTogglers) toggle(allExpanded);
+        };
+        Grid.SetColumn(viewChangesBtn, 2);
+        headerGrid.Children.Add(viewChangesBtn);
 
         var filesList = Ui.Stack();
         filesList.Spacing = 0;
-        foreach (var change in summary.FileChanges.Take(10)) {
+        filesList.Padding = new Thickness(0, 4, 0, 4);
+
+        foreach (var change in summary.FileChanges.Take(12)) {
             var fileExpanded = false;
             var fileLoaded = false;
 
-            var fGrid = new Grid { ColumnSpacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
-            fGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            var fGrid = new Grid { ColumnSpacing = 12, HorizontalAlignment = HorizontalAlignment.Stretch };
             fGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
             fGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            fGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
 
-            var fIcon = Ui.FluentGlyph("\uE8A5", 12);
-            fIcon.Opacity = 0.62;
-            fGrid.Children.Add(fIcon);
+            var (dirPrefix, fileName) = SplitDisplayPath(change.Path, change.DisplayName);
+            var pathTb = new TextBlock {
+                FontSize = 13.5,
+                TextWrapping = TextWrapping.NoWrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            if (dirPrefix.Length > 0) {
+                pathTb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
+                    Text = dirPrefix,
+                    Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(140, 128, 128, 128))
+                });
+            }
+            pathTb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
+                Text = fileName,
+                FontWeight = new Windows.UI.Text.FontWeight(500)
+            });
+            fGrid.Children.Add(pathTb);
 
-            var fName = Ui.Text(change.DisplayName, 12);
-            fName.FontFamily = new FontFamily("Cascadia Code, Consolas, monospace");
-            fName.TextWrapping = TextWrapping.NoWrap;
-            fName.TextTrimming = TextTrimming.CharacterEllipsis;
-            fName.VerticalAlignment = VerticalAlignment.Center;
-            Grid.SetColumn(fName, 1);
-            fGrid.Children.Add(fName);
-
-            var fDiff = RenderDiffBadge(change.Added, change.Removed);
-            Grid.SetColumn(fDiff, 2);
+            var fDiff = RenderDiffBadge(change.Added, change.Removed, alwaysShowBoth: true, fontSize: 13);
+            Grid.SetColumn(fDiff, 1);
             fGrid.Children.Add(fDiff);
-
-            var fChevron = Ui.FluentGlyph("\uE76C", 9.5);
-            fChevron.Opacity = 0.5;
-            Grid.SetColumn(fChevron, 3);
-            fGrid.Children.Add(fChevron);
 
             var fBtn = new Button {
                 Content = fGrid,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                Padding = new Thickness(12, 6, 12, 6),
-                MinHeight = 30,
+                Padding = new Thickness(16, 9, 16, 9),
+                MinHeight = 36,
                 CornerRadius = new CornerRadius(0),
                 Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
                 BorderThickness = new Thickness(0)
@@ -2134,9 +2253,8 @@ internal sealed class MainWindow : Window {
 
             var diffHost = new Border { Visibility = Visibility.Collapsed };
             var capturedTools = change.Tools;
-            fBtn.Click += (_, _) => {
-                fileExpanded = !fileExpanded;
-                fChevron.Glyph = fileExpanded ? "\uE70E" : "\uE76C";
+            void SetExpanded(bool state) {
+                fileExpanded = state;
                 if (fileExpanded && !fileLoaded) {
                     fileLoaded = true;
                     var merged = new List<DiffLine>();
@@ -2149,21 +2267,23 @@ internal sealed class MainWindow : Window {
                         : RenderToolDetails(capturedTools[^1]);
                 }
                 diffHost.Visibility = fileExpanded ? Visibility.Visible : Visibility.Collapsed;
-            };
+            }
+            rowTogglers.Add(SetExpanded);
+            fBtn.Click += (_, _) => SetExpanded(!fileExpanded);
 
             filesList.Children.Add(fBtn);
             filesList.Children.Add(diffHost);
         }
 
-        if (summary.FileChanges.Length > 10) {
-            var more = Ui.Caption($"另有 {summary.FileChanges.Length - 10} 个文件变更，可展开上方过程查看全部");
-            more.Margin = new Thickness(12, 4, 12, 8);
+        if (summary.FileChanges.Length > 12) {
+            var more = Ui.Caption($"另有 {summary.FileChanges.Length - 12} 个文件变更，可展开上方过程查看全部");
+            more.Margin = new Thickness(16, 4, 16, 8);
             filesList.Children.Add(more);
         }
 
         var cardStack = Ui.Stack(headerGrid, Ui.Divider(), filesList);
         cardStack.Spacing = 0;
-        return Ui.Surface(cardStack, "LayerFillColorAltBrush", new Thickness(0), 10);
+        return Ui.Surface(cardStack, "CardBackgroundFillColorDefaultBrush", new Thickness(0), 14, bordered: true);
     }
 
     private static string MessageFingerprint(ChatMessage message, bool isRunningHere) {
