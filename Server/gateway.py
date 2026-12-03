@@ -559,6 +559,8 @@ class Gateway:
             return False
         self.transcript_state[s["id"]] = sig
         turn_steps = []
+        turn_tool_outputs = {}
+        turn_tool_args = {}
         try:
             with transcript.open("r", encoding="utf-8", errors="replace") as f:
                 for line in f:
@@ -572,11 +574,21 @@ class Gateway:
                     t = obj.get("type")
                     if t == "USER_INPUT":
                         turn_steps = []
+                        turn_tool_outputs = {}
+                        turn_tool_args = {}
                     elif t == "PLANNER_RESPONSE":
                         turn_steps.append(obj)
+                        base_idx = obj.get("step_index", 0)
+                        for offset, tc in enumerate(obj.get("tool_calls") or []):
+                            if isinstance(tc, dict) and isinstance(tc.get("args"), dict):
+                                turn_tool_args[base_idx + 1 + offset] = (tc.get("name") or "", tc["args"])
+                    elif t == "GENERIC":
+                        c = obj.get("content") or ""
+                        if c:
+                            turn_tool_outputs[obj.get("step_index", 0)] = c
         except OSError:
             return False
-        if not turn_steps:
+        if not turn_steps and not turn_tool_outputs and not turn_tool_args:
             return False
         parts = m.setdefault("steps", [])
         changed = False
@@ -600,6 +612,33 @@ class Gateway:
                 if content and not item.get("text"):
                     item["text"] = content
                     changed = True
+        for tool in m.get("tools") or []:
+            try:
+                tid = int(tool.get("id", -1))
+            except (ValueError, TypeError):
+                continue
+            if not tool.get("output") and tid in turn_tool_outputs:
+                tool["output"] = str(turn_tool_outputs[tid])[:100000]
+                changed = True
+            if tool.get("name") in ("edit_file", "write_file", "replace_file_content", "multi_replace_file_content") and tid in turn_tool_args:
+                tc_name, raw_args = turn_tool_args[tid]
+                if not tc_name or tc_name == tool.get("name"):
+                    params = tool.get("parameters")
+                    if not isinstance(params, dict):
+                        params = {}
+                        tool["parameters"] = params
+                    for k in ("Target", "Replacement", "Edits", "Content", "TargetContent", "ReplacementContent", "ReplacementChunks"):
+                        if k not in params and k in raw_args:
+                            v = raw_args[k]
+                            if isinstance(v, str):
+                                try:
+                                    v = json.loads(v)
+                                except ValueError:
+                                    pass
+                            if isinstance(v, str) and len(v) > 65536:
+                                v = v[:65536]
+                            params[k] = v
+                            changed = True
         if changed:
             parts.sort(key=lambda v: v.get("index", 0))
         return changed
