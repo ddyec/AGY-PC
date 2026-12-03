@@ -70,28 +70,28 @@ internal sealed class DesktopShell {
         brandRow.Children.Add(newThreadBtn);
         paneGrid.Children.Add(brandRow);
 
-        // Quiet borderless vertical navigation items (Codex / Linear style — no boxed toolbar)
+        // Quiet borderless vertical navigation items (comfortable touch/click height)
         var navList = Ui.Stack();
-        navList.Spacing = 2;
+        navList.Spacing = 4;
         foreach (var spec in new[] {
             ("chat", "线程对话", "\uE8BD"),
             ("files", "工作区文件", "\uE8B7"),
             ("skills", "技能与指令", "\uE945"),
             ("build", "本机混合构建", "\uE90F")
         }) {
-            var icon = Ui.FluentGlyph(spec.Item3, 13.5);
-            var label = Ui.Text(spec.Item2, 13);
+            var icon = Ui.FluentGlyph(spec.Item3, 15.5);
+            var label = Ui.Text(spec.Item2, 14);
             label.FontWeight = new() { Weight = 500 };
             var row = Ui.Inline(icon, label);
-            row.Spacing = 10;
+            row.Spacing = 12;
             var btn = new Button {
                 Content = row,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Left,
-                Height = 32,
-                MinHeight = 32,
-                Padding = new Thickness(10, 4, 10, 4),
-                CornerRadius = new CornerRadius(8),
+                Height = 40,
+                MinHeight = 40,
+                Padding = new Thickness(12, 8, 12, 8),
+                CornerRadius = new CornerRadius(9),
                 BorderThickness = new Thickness(0),
                 Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent)
             };

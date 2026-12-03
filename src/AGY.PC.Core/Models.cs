@@ -253,7 +253,7 @@ public static class TimelinePresentation {
     };
 
     private static readonly System.Text.RegularExpressions.Regex MultiWhitespace = new(@"\s+", System.Text.RegularExpressions.RegexOptions.Compiled);
-    private static readonly System.Text.RegularExpressions.Regex OutputDiffCountsRegex = new(@"\(\+(\d+)/-(\d+)\s+lines?\)", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex OutputDiffCountsRegex = new(@"\(\+(\d+)\s*/\s*-(\d+)", System.Text.RegularExpressions.RegexOptions.Compiled);
 
     public static TimelineTurn Build(ChatMessage message, bool isRunning) {
         if (message.Role == "user") {
@@ -424,6 +424,27 @@ public static class TimelinePresentation {
         return string.Join(" · ", seen) + suffix;
     }
 
+    private static bool TryGetPropertyCI(JsonElement obj, out JsonElement found, params string[] names) {
+        if (obj.ValueKind == JsonValueKind.Object) {
+            foreach (var name in names) {
+                if (obj.TryGetProperty(name, out found)) return true;
+            }
+            foreach (var prop in obj.EnumerateObject()) {
+                foreach (var name in names) {
+                    if (prop.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) {
+                        found = prop.Value;
+                        return true;
+                    }
+                }
+            }
+        }
+        found = default;
+        return false;
+    }
+
+    private static string? GetStringCI(JsonElement obj, params string[] names) =>
+        TryGetPropertyCI(obj, out var prop, names) && prop.ValueKind == JsonValueKind.String ? prop.GetString() : null;
+
     public static (int Added, int Removed, DiffLine[] Lines) ComputeToolDiff(ToolCall tool) {
         var name = (tool.Name ?? "").Trim();
         var isEdit = name is "edit" or "edit_file" or "replace_file_content" or "multi_replace_file_content";
@@ -458,46 +479,44 @@ public static class TimelinePresentation {
 
         if (tool.Parameters.ValueKind == JsonValueKind.Object) {
             if (isWrite) {
-                var content = FirstNonEmpty(tool.Parameters, "Content", "CodeContent", "content", "text");
-                if (content is not null) {
+                var content = GetStringCI(tool.Parameters, "Content", "CodeContent", "content", "text");
+                if (!string.IsNullOrEmpty(content)) {
                     var lines = content.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
                     added += lines.Length;
                     foreach (var line in lines.Take(120)) diffLines.Add(new DiffLine('+', line));
                 }
             } else {
-                if (tool.Parameters.TryGetProperty("Edits", out var editsProp) && editsProp.ValueKind == JsonValueKind.Array) {
+                if (TryGetPropertyCI(tool.Parameters, out var editsProp, "Edits", "ReplacementChunks", "chunks") && editsProp.ValueKind == JsonValueKind.Array) {
                     foreach (var item in editsProp.EnumerateArray()) {
                         if (item.ValueKind != JsonValueKind.Object) continue;
-                        var t = item.TryGetProperty("Target", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
-                        var r = item.TryGetProperty("Replacement", out var rp) && rp.ValueKind == JsonValueKind.String ? rp.GetString() : null;
-                        AddBlock(t, r);
-                    }
-                } else if (tool.Parameters.TryGetProperty("ReplacementChunks", out var chunksProp) && chunksProp.ValueKind == JsonValueKind.Array) {
-                    foreach (var item in chunksProp.EnumerateArray()) {
-                        if (item.ValueKind != JsonValueKind.Object) continue;
-                        var t = item.TryGetProperty("TargetContent", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString() : null;
-                        var r = item.TryGetProperty("ReplacementContent", out var rp) && rp.ValueKind == JsonValueKind.String ? rp.GetString() : null;
-                        AddBlock(t, r);
+                        var t = GetStringCI(item, "Target", "TargetContent", "old_string", "old_text", "oldText", "search");
+                        var r = GetStringCI(item, "Replacement", "ReplacementContent", "new_string", "new_text", "newText", "replace");
+                        if (t is not null || r is not null) AddBlock(t, r);
                     }
                 } else {
-                    var t = tool.Parameters.TryGetProperty("Target", out var tp) && tp.ValueKind == JsonValueKind.String ? tp.GetString()
-                        : tool.Parameters.TryGetProperty("TargetContent", out var tcp) && tcp.ValueKind == JsonValueKind.String ? tcp.GetString()
-                        : tool.Parameters.TryGetProperty("old_string", out var osp) && osp.ValueKind == JsonValueKind.String ? osp.GetString()
-                        : null;
-                    var r = tool.Parameters.TryGetProperty("Replacement", out var rp) && rp.ValueKind == JsonValueKind.String ? rp.GetString()
-                        : tool.Parameters.TryGetProperty("ReplacementContent", out var rcp) && rcp.ValueKind == JsonValueKind.String ? rcp.GetString()
-                        : tool.Parameters.TryGetProperty("new_string", out var nsp) && nsp.ValueKind == JsonValueKind.String ? nsp.GetString()
-                        : null;
+                    var t = GetStringCI(tool.Parameters, "Target", "TargetContent", "old_string", "old_text", "oldText", "search");
+                    var r = GetStringCI(tool.Parameters, "Replacement", "ReplacementContent", "new_string", "new_text", "newText", "replace");
                     if (t is not null || r is not null) AddBlock(t, r);
                 }
             }
         }
 
         if (added == 0 && removed == 0 && !string.IsNullOrEmpty(tool.Output)) {
-            var m = OutputDiffCountsRegex.Match(tool.Output);
-            if (m.Success) {
-                int.TryParse(m.Groups[1].Value, out added);
-                int.TryParse(m.Groups[2].Value, out removed);
+            foreach (System.Text.RegularExpressions.Match m in OutputDiffCountsRegex.Matches(tool.Output)) {
+                if (int.TryParse(m.Groups[1].Value, out var a)) added += a;
+                if (int.TryParse(m.Groups[2].Value, out var r)) removed += r;
+            }
+        }
+
+        if (added == 0 && removed == 0 && !string.IsNullOrEmpty(tool.Output)) {
+            foreach (var rawLine in tool.Output.Replace("\r\n", "\n").Split('\n')) {
+                if (rawLine.StartsWith('+') && !rawLine.StartsWith("+++")) {
+                    added++;
+                    if (diffLines.Count < 160) diffLines.Add(new DiffLine('+', rawLine[1..]));
+                } else if (rawLine.StartsWith('-') && !rawLine.StartsWith("---")) {
+                    removed++;
+                    if (diffLines.Count < 160) diffLines.Add(new DiffLine('-', rawLine[1..]));
+                }
             }
         }
 

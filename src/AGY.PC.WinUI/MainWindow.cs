@@ -1552,14 +1552,15 @@ internal sealed class MainWindow : Window {
 
     private static StackPanel RenderDiffBadge(int added, int removed, bool alwaysShowBoth = false, double fontSize = 12) {
         var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        if (alwaysShowBoth || added > 0) {
+        var showBoth = alwaysShowBoth && (added > 0 || removed > 0);
+        if (showBoth || added > 0) {
             var addText = Ui.Text($"+{added}", fontSize);
             addText.FontFamily = new FontFamily("Cascadia Code, Consolas, monospace");
             addText.FontWeight = new Windows.UI.Text.FontWeight(500);
             addText.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 22, 163, 74));
             row.Children.Add(addText);
         }
-        if (alwaysShowBoth || removed > 0) {
+        if (showBoth || removed > 0) {
             var remText = Ui.Text($"-{removed}", fontSize);
             remText.FontFamily = new FontFamily("Cascadia Code, Consolas, monospace");
             remText.FontWeight = new Windows.UI.Text.FontWeight(500);
@@ -2589,23 +2590,7 @@ internal sealed class MainWindow : Window {
                     var imgName = string.IsNullOrWhiteSpace(rawLabel) ? Path.GetFileName(remotePath) : rawLabel.Trim('`', ' ');
                     imageItems.Add((imgName, remotePath));
                 }
-                continue;
             }
-            var dedupKey = remotePath ?? rawLink.Split('#')[0];
-            if (!seenTargets.Add(dedupKey)) continue;
-            var cleanLabel = rawLabel.Trim('`', ' ');
-            if (remotePath is not null && Path.GetFileName(remotePath) is { Length: > 0 } fileName && (cleanLabel.Contains("::") || cleanLabel.Length == 0 || !cleanLabel.Contains('.'))) {
-                cleanLabel = fileName;
-            }
-            if (string.IsNullOrWhiteSpace(cleanLabel)) cleanLabel = dedupKey;
-            var capturedLink = rawLink;
-            var capturedLabel = cleanLabel;
-            var isWeb = Uri.TryCreate(rawLink, UriKind.Absolute, out var webUri) && webUri.Scheme is "http" or "https";
-            fileButtons.Add(Ui.ToolbarButton(
-                capturedLabel,
-                isWeb ? Symbol.Globe : Symbol.OpenFile,
-                dedupKey,
-                () => Run(() => OpenLinkAsync(capturedLink, capturedLabel))));
         }
 
         if (imageItems.Count == 0 && fileButtons.Count == 0) return null;
@@ -2622,11 +2607,7 @@ internal sealed class MainWindow : Window {
         }
 
         if (fileButtons.Count > 0) {
-            var groupStack = Ui.Stack(
-                Ui.SectionLabel($"相关文件与产物 · {fileButtons.Count}"),
-                Ui.Wrap(8, 8, fileButtons.ToArray()));
-            groupStack.Spacing = 8;
-            container.Children.Add(Ui.Surface(groupStack, "LayerFillColorAltBrush", new Thickness(12, 10, 12, 10), 10));
+            container.Children.Add(Ui.Wrap(8, 8, fileButtons.ToArray()));
         }
 
         return container;
