@@ -99,8 +99,8 @@ static class Program {
         await Test("Whole-folder reference persists as one path, not expanded contents",async()=>{
             var store=new MemoryStore();var fake=new Fake();using var work=new Workspace(store,_=>new(Creds,fake));await work.ConnectAsync(Creds);work.AddReference(new("/work/project","project/",true));await work.SendAsync();Assert(fake.Submissions==1&&fake.LastReferences.SequenceEqual(new[]{"/work/project"}),"folder path");Assert(work.Pending is null&&work.Draft.References.Length==0,"reconciled");
         });
-        await Test("Lost response after admission reconciles on restart without resending",async()=>{
-            var store=new MemoryStore();var fake=new Fake{LoseAfterAdmission=true};using(var work=new Workspace(store,_=>new(Creds,fake))){await work.ConnectAsync(Creds);work.UpdateDraft("do once");await Throws<HttpRequestException>(work.SendAsync);Assert(work.Pending is not null,"pending retained");}
+        await Test("Lost response after admission reconciles immediately without resending",async()=>{
+            var store=new MemoryStore();var fake=new Fake{LoseAfterAdmission=true};using(var work=new Workspace(store,_=>new(Creds,fake))){await work.ConnectAsync(Creds);work.UpdateDraft("do once");await work.SendAsync();Assert(work.Pending is null&&fake.Submissions==1,"reconciled immediately without resend");}
             using(var work=new Workspace(store,_=>new(Creds,fake))){await work.ConnectAsync(Creds);Assert(work.Pending is null&&fake.Submissions==1,"no automatic resubmit");}
         });
         await Test("Unadmitted send retries same request ID only on explicit action",async()=>{
@@ -371,6 +371,25 @@ static class Program {
             work.UpdateDraft("/btw 现在改了几个文件？");
             await work.BtwAsync();
             Assert(fake.Stops==0&&fake.Submissions==2&&fake.LastDelivery=="steer"&&work.Draft.Text=="","custom /btw clears draft and sends lossless steer");
+        });
+        await Test("WindowsSecurity, SCP settings, single-side deliverables and ExecutionEngine",async()=>{
+            Assert(WindowsSecurity.ClassifyDangerousCommand("reg add HKLM\\Software\\Test /v A /d 1").Length>0,"registry write flagged as dangerous");
+            Assert(WindowsSecurity.ClassifyDangerousCommand("Stop-Service Spooler").Length>0,"service stop flagged as dangerous");
+            Assert(WindowsSecurity.ClassifyDangerousCommand("dotnet build -c Release").Length==0,"normal build command is safe");
+            Assert(FileRules.MaxFile==2L*1024*1024*1024,"2 GiB max file limit lifted");
+            Assert(FileRules.IsWindowsOnlyDeliverable("AGY-PC-Setup.exe")&&FileRules.IsWindowsOnlyDeliverable("AGY-PC-win-x64.zip"),"Windows deliverables stay on Windows");
+            Assert(!FileRules.IsWindowsOnlyDeliverable("report.pdf")&&!FileRules.IsWindowsOnlyDeliverable("app.ipa"),"cross-platform files upload to server");
+            var scp=new ScpSettings(true,"10.0.0.5",22,"ubuntu","",25);
+            Assert(scp.IsConfigured&&scp.ThresholdBytes==25L*1024*1024,"SCP config threshold");
+            var uac=new Approval(Guid.NewGuid().ToString(),Sid,"windows_uac_approval",JsonDocument.Parse("{}").RootElement,0,9999999999,"uac_question","Windows UAC","确认执行？","需要重启打印服务",["系统服务与驱动控制"],"windows","Stop-Service Spooler");
+            Assert(uac.IsUacQuestion&&!uac.IsInteractiveQuestion,"UAC question detected");
+            var q=new Approval(Guid.NewGuid().ToString(),Sid,"ask_question",JsonDocument.Parse("{}").RootElement,0,9999999999,"question","AGY 向你提问");
+            Assert(q.IsInteractiveQuestion&&!q.IsUacQuestion,"interactive question detected");
+            using var engine=new ExecutionEngine();
+            int writes=0;
+            engine.EnqueuePersistence(()=>Interlocked.Increment(ref writes));
+            await engine.FlushPersistenceAsync(()=>Interlocked.Increment(ref writes),TimeSpan.FromSeconds(2));
+            Assert(writes>=1,"background persistence lane executes off-UI");
         });
         Console.WriteLine($"{passed} meaningful checks passed.");
     }

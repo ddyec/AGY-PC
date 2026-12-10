@@ -1,4 +1,4 @@
-param([string]$BuildDirectory)
+﻿param([string]$BuildDirectory)
 $ErrorActionPreference='Stop'
 try {
     if ($env:OS -ne 'Windows_NT') { throw '请在 Windows 中运行。' }
@@ -53,6 +53,11 @@ try {
         'src\AGY.PC.Core\HybridBuild.cs',
         'src\AGY.PC.Core\Models.cs',
         'src\AGY.PC.Core\Workspace.cs',
+        'src\AGY.PC.Core\ExecutionEngine.cs',
+        'src\AGY.PC.Core\ScpTransfer.cs',
+        'src\AGY.PC.Core\WindowsSecurity.cs',
+        'src\AGY.PC.WinUI\Storage.cs',
+        'src\AGY.PC.WinUI\app.manifest',
         'tests\AGY.PC.Tests\Program.cs',
         'scripts\collect-winui-diagnostics.ps1',
         'src\AGY.PC.WinUI\DesktopShell.cs',

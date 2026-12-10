@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import socketserver
 import tempfile
@@ -11,10 +12,38 @@ import uuid
 
 class HybridError(ValueError): pass
 
+_WINDOWS_DANGER_RULES = [
+    ("磁盘与分区操作", re.compile(r"\b(diskpart|format(\.com)?|bcdedit|vssadmin|wbadmin|cipher\s+/w|chkdsk\s+[^\n]*\/f|sfc\s+/scannow|dism(\.exe)?)\b", re.IGNORECASE)),
+    ("注册表修改", re.compile(r"\breg(\.exe)?\s+(add|delete|import|restore|unload)\b|(Set-ItemProperty|New-ItemProperty|Remove-ItemProperty|Remove-Item|New-Item)\b[^\n]*(HKLM:|HKCU:|HKCR:|Registry::)", re.IGNORECASE)),
+    ("系统服务与驱动控制", re.compile(r"\bsc(\.exe)?\s+(delete|stop|config|create|failure)\b|\b(Stop-Service|Set-Service|Remove-Service|New-Service|pnputil)\b", re.IGNORECASE)),
+    ("防火墙与安全策略修改", re.compile(r"\bnetsh\s+advfirewall\b|\b(Set-MpPreference|Add-MpPreference|Remove-MpPreference|secedit|auditpol)\b", re.IGNORECASE)),
+    ("账户与权限修改", re.compile(r"\bnet(\.exe)?\s+(user|localgroup)\b|\b(icacls|takeown|Set-Acl)\b", re.IGNORECASE)),
+    ("计划任务修改", re.compile(r"\bschtasks(\.exe)?\s+/(create|delete|change)\b|\b(Register-ScheduledTask|Unregister-ScheduledTask)\b", re.IGNORECASE)),
+    ("系统关机或重启", re.compile(r"\b(shutdown(\.exe)?|Restart-Computer|Stop-Computer)\b", re.IGNORECASE)),
+    ("提权或绕过执行策略", re.compile(r"Start-Process\b[^\n]*-Verb\s+RunAs|\bSet-ExecutionPolicy\b|-(EncodedCommand|enc)\s+[A-Za-z0-9+/=]{12,}", re.IGNORECASE)),
+    ("系统级软件安装/卸载", re.compile(r"\b(msiexec(\.exe)?|wusa(\.exe)?)\b|\b(winget|choco)\s+(install|upgrade|uninstall)\b", re.IGNORECASE)),
+    ("高危递归删除", re.compile(r"((Remove-Item|ri|del|erase|rd|rmdir|rm)\b[^\n]*(-Recurse|-Force|/s\b|/q\b|-rf\b)[^\n]*([A-Za-z]:\\(Windows|Program Files|ProgramData|Users|\s|$)|\$env:SystemRoot|\$env:WINDIR|HKLM:|HKCU:))", re.IGNORECASE)),
+]
+
+
+def classify_windows_danger(command: str) -> list[str]:
+    """Return matched risk labels for dangerous Windows commands; empty if benign."""
+    if not isinstance(command, str) or not command.strip():
+        return []
+    risks = []
+    for label, pattern in _WINDOWS_DANGER_RULES:
+        if pattern.search(command):
+            risks.append(label)
+    return risks
+
+
 class HybridBroker:
-    def __init__(self, gateway, timeout=1200, lease=90):
+    DEVICE_TTL = 45.0
+
+    def __init__(self, gateway, timeout=1200, lease=180):
         self.gateway, self.timeout, self.lease = gateway, timeout, lease
         self.lock = threading.RLock(); self.devices = {}; self.jobs = {}; self.contexts = {}
+        self.probes = {}  # deviceID -> {'nonce': str, 'event': Event, 'acked': bool}
         self.directory = tempfile.TemporaryDirectory(prefix='agy-build-')
         self.path = str(Path(self.directory.name)/'tool.sock')
         broker = self
@@ -51,7 +80,7 @@ class HybridBroker:
         for token in tokens:self.finish(token)
 
     ALLOWED_PLATFORMS = {('macos','x86_64'),('windows','x86_64'),('windows','arm64')}
-    ALLOWED_TOOLS = ('swift','xcodebuild','clang','cmake','node','npm','dotnet','cargo','python3','make','powershell','pwsh','wsl','msbuild')
+    ALLOWED_TOOLS = ('swift','xcodebuild','clang','cmake','node','npm','dotnet','cargo','python3','make','powershell','pwsh','wsl','msbuild','scp','ssh')
 
     def register(self, sid, body):
         self.gateway.get(sid)
@@ -60,9 +89,14 @@ class HybridBroker:
         try: uuid.UUID(device)
         except (ValueError,TypeError,AttributeError): raise HybridError('Invalid device ID')
         if (platform,arch) not in self.ALLOWED_PLATFORMS:raise HybridError('Expected Intel Mac or Windows PC')
-        if not isinstance(tools,list) or len(tools)>20 or any(t not in self.ALLOWED_TOOLS for t in tools):raise HybridError('Invalid toolchains')
+        if not isinstance(tools,list) or len(tools)>24 or any(t not in self.ALLOWED_TOOLS for t in tools):raise HybridError('Invalid toolchains')
         with self.lock:
-            self.devices[(sid,device)]={'deviceID':device,'platform':platform,'architecture':arch,'tools':tools,'seen':time.monotonic()}
+            self.devices[(sid,device)]={
+                'deviceID':device,'platform':platform,'architecture':arch,'tools':tools,
+                'elevated':bool(body.get('elevated',False)),
+                'scpAvailable':bool(body.get('scpAvailable',False)),
+                'seen':time.monotonic()
+            }
         return {'registered':True,'accountProfile':self.gateway.account_profile}
 
     def inspect(self,sid):
@@ -71,14 +105,62 @@ class HybridBroker:
         if any(cwd.glob('*.sln')) or any(cwd.glob('*.csproj')) or any(cwd.glob('src/*/*.csproj')) or (cwd/'Directory.Build.props').is_file() or (cwd/'build-manifest.json').is_file():hints.append('windows')
         if (cwd/'package.json').is_file():hints.append('server-web (unless Electron/macOS/Windows native packaging is requested)')
         if (cwd/'CMakeLists.txt').is_file() or (cwd/'Cargo.toml').is_file():hints.append('server by default; macos/windows for native targets')
+        now = time.monotonic()
         with self.lock:
-            seen=set(); devices=[]
+            by_id = {}
             for target_sid in (sid,'*'):
                 for (s,_),d in self.devices.items():
-                    if s==target_sid and time.monotonic()-d['seen']<15 and d['deviceID'] not in seen:
-                        seen.add(d['deviceID'])
-                        devices.append({k:v for k,v in d.items() if k!='seen'})
-        return {'devices':devices,'projectHints':hints,'server':{'platform':'linux','architecture':os.uname().machine},'policy':'Use the server native terminal for web/Linux tasks. Use build for macOS or Windows native targets; inspect manifests and user intent, not filename alone. Never claim a missing toolchain or offline device is available.'}
+                    age = now - d['seen']
+                    if s==target_sid and age < self.DEVICE_TTL:
+                        did = d['deviceID']
+                        if did not in by_id or d['seen'] > by_id[did]['seen']:
+                            by_id[did] = d
+            ordered = sorted(by_id.values(), key=lambda x: x['seen'], reverse=True)
+            devices = []
+            for d in ordered:
+                item = {k:v for k,v in d.items() if k!='seen'}
+                item['lastSeenAgo'] = round(max(0.0, now - d['seen']), 1)
+                devices.append(item)
+        return {
+            'devices':devices,
+            'recentJobs': self._recent_jobs(sid),
+            'projectHints':hints,
+            'server':{'platform':'linux','architecture':os.uname().machine},
+            'policy':'Use the server native terminal for web/Linux tasks. Use build for macOS or Windows native targets; inspect manifests and user intent, not filename alone. For pure Windows system queries (no project files needed), pass syncWorkspace=false. For dangerous/privileged Windows commands, always pass reason explaining why the operation is required so UAC approval can be presented to the user. Use artifactDestination (auto/device/server/both) to avoid storing client-specific deliverables on both sides. Never claim a missing toolchain or offline device is available.'
+        }
+
+    def _recent_jobs(self, sid, limit=5):
+        with self.lock:
+            items = [
+                {
+                    'id': j['id'],
+                    'state': j['state'],
+                    'command': j['command'][:160],
+                    'result': j.get('result'),
+                    'error': j.get('error'),
+                }
+                for j in self.jobs.values()
+                if j.get('sessionID') == sid and j.get('state') in ('completed', 'completed_after_disconnect', 'failed')
+            ]
+        return items[-limit:]
+
+    def _probe_device(self, device_id, wait_seconds=4.5):
+        """Real-time liveness probe: if device hasn't polled in the last 3s, issue a probe nonce and wait for ACK."""
+        now = time.monotonic()
+        with self.lock:
+            latest = max((d['seen'] for (_, did), d in self.devices.items() if did == device_id), default=0.0)
+            if now - latest <= 3.0:
+                return True
+            nonce = secrets.token_urlsafe(12)
+            ev = threading.Event()
+            self.probes[device_id] = {'nonce': nonce, 'event': ev, 'acked': False}
+        ev.wait(wait_seconds)
+        with self.lock:
+            entry = self.probes.pop(device_id, None)
+            if entry and entry.get('acked'):
+                return True
+            latest_after = max((d['seen'] for (_, did), d in self.devices.items() if did == device_id), default=0.0)
+            return (time.monotonic() - latest_after) < self.DEVICE_TTL
 
     def tool(self,token,operation,args):
         with self.lock: context=self.contexts.get(token)
@@ -87,42 +169,84 @@ class HybridBroker:
         if operation=='inspect':return self.inspect(sid)
         if operation!='build':raise HybridError('Unknown build operation')
         command=args.get('command'); artifacts=args.get('artifacts',[]); subdir=args.get('subdirectory','.')
+        reason=args.get('reason','')
+        target_platform=args.get('platform')
+        sync_workspace=bool(args.get('syncWorkspace', True))
+        artifact_dest=args.get('artifactDestination', 'auto')
+        if artifact_dest not in ('auto', 'device', 'server', 'both'):
+            artifact_dest = 'auto'
         if not isinstance(command,str) or not command.strip() or len(command.encode())>16000:raise HybridError('Invalid build command')
         if not isinstance(artifacts,list) or len(artifacts)>7:raise HybridError('At most 7 artifact paths')
         for p in [subdir]+artifacts:
             if not isinstance(p,str) or not p or p.startswith(('/', '~')) or '\\' in p or '..' in Path(p).parts or '\0' in p:raise HybridError('Paths must be project-relative without parent traversal')
         devices=self.inspect(sid)['devices']
+        if target_platform in ('windows','macos'):
+            matched = [d for d in devices if d.get('platform')==target_platform]
+            if matched: devices = matched
         if not devices:raise HybridError('No online Mac or Windows PC for this conversation. Open the client app and enable AI builds; do not substitute a server build for a native target.')
-        device=devices[0]['deviceID']
-        # Note: In review mode, the CLI PreToolUse hook (review_hook.py) has ALREADY required and obtained
-        # explicit user approval for the `run_command` invocation of `device_tool.py build`. Requiring a second
-        # nested approval here blocks `run_command` past its 10s synchronous wait window and causes backgrounding hangs.
+        chosen=devices[0]
+        device=chosen['deviceID']
+        platform_label='Windows PC' if chosen.get('platform')=='windows' else 'Mac'
+        if not self._probe_device(device):
+            raise HybridError(f'{platform_label} 实时探测未响应，设备可能已休眠或断网，请检查客户端连接后重试。')
+        uac_approved=False
+        uac_risks=[]
+        if chosen.get('platform')=='windows':
+            uac_risks=classify_windows_danger(command)
+            if uac_risks:
+                clean_reason = reason.strip() if isinstance(reason, str) else ''
+                if not clean_reason:
+                    raise HybridError(
+                        '检测到 Windows 高危/系统级操作（' + '、'.join(uac_risks) +
+                        '）。请重新调用并在 reason 参数中向用户说明执行此操作的具体理由，以触发 UAC 审批。'
+                    )
+                if self.gateway.review is None or not review_token:
+                    raise HybridError('当前会话未启用 UAC 审批通道，已拒绝 Windows 高危操作。')
+                reply = self.gateway.review.wait_uac(review_token, command, clean_reason, uac_risks, platform='windows')
+                decision = reply.get('decision') if isinstance(reply, dict) else reply
+                if decision != 'allow':
+                    raise HybridError('用户拒绝了此次 Windows UAC 危险操作审批。')
+                uac_approved=True
         with self.lock:
             if token not in self.contexts:raise HybridError('AI turn ended')
-            if any(j['deviceID']==device and j['state'] in ('queued','running') for j in self.jobs.values()):raise HybridError('Mac busy; wait for the existing build')
+            if any(j['deviceID']==device and j['state'] in ('queued','running') for j in self.jobs.values()):raise HybridError(f'{platform_label} busy; wait for the existing build')
             if len(self.jobs)>200:
                 self.jobs={k:j for k,j in self.jobs.items() if j['state'] in ('queued','running')}
-            jid=str(uuid.uuid4()); job={'id':jid,'sessionID':sid,'deviceID':device,'command':command,'subdirectory':subdir,'artifacts':artifacts,'state':'queued','deadline':time.time()+self.timeout,'_token':token,'_lease':time.monotonic()+self.lease}
+            jid=str(uuid.uuid4())
+            job={
+                'id':jid,'sessionID':sid,'deviceID':device,'command':command,'subdirectory':subdir,
+                'artifacts':artifacts,'syncWorkspace':sync_workspace,'artifactDestination':artifact_dest,
+                'uacApproved':uac_approved,'uacReason':reason.strip() if isinstance(reason,str) else '','uacRisks':uac_risks,
+                'state':'queued','deadline':time.time()+self.timeout,'_token':token,'_lease':time.monotonic()+self.lease
+            }
             self.jobs[jid]=job
         while True:
             with self.lock:
                 if job['state'] not in ('queued','running'):return {k:v for k,v in job.items() if not k.startswith('_')}
                 if time.time()>job['deadline'] or time.monotonic()>job['_lease']:
-                    job.update(state='failed',error='Mac disconnected or timed out; execution may have started. Not retried.');continue
+                    job.update(state='failed',error=f'{platform_label} disconnected or timed out; execution may have started. Not retried.');continue
             time.sleep(.2)
 
     def poll(self,device,body=None):
         with self.lock:
             if isinstance(body,dict) and (body.get('platform'),body.get('architecture')) in self.ALLOWED_PLATFORMS:
                 tools=body.get('tools',[])
-                if isinstance(tools,list) and len(tools)<=20 and all(t in self.ALLOWED_TOOLS for t in tools):
+                if isinstance(tools,list) and len(tools)<=24 and all(t in self.ALLOWED_TOOLS for t in tools):
                     try:
                         uuid.UUID(device)
-                        self.devices[('*',device)]={'deviceID':device,'platform':body.get('platform'),'architecture':body.get('architecture'),'tools':tools,'seen':time.monotonic()}
+                        self.devices[('*',device)]={
+                            'deviceID':device,'platform':body.get('platform'),'architecture':body.get('architecture'),
+                            'tools':tools,'elevated':bool(body.get('elevated',False)),
+                            'scpAvailable':bool(body.get('scpAvailable',False)),'seen':time.monotonic()
+                        }
                     except (ValueError,TypeError,AttributeError):
                         pass
             for (sid,did),d in self.devices.items():
                 if did==device:d['seen']=time.monotonic()
+            probe = self.probes.get(device)
+            if probe is not None:
+                probe['acked'] = True
+                probe['event'].set()
             for j in self.jobs.values():
                 if j['deviceID']==device and j['state']=='queued':
                     if time.monotonic()>j['_lease'] or time.time()>j['deadline']:j.update(state='failed',error='Dispatch expired');continue
@@ -134,21 +258,23 @@ class HybridBroker:
         with self.lock:
             j=self.jobs.get(jid)
             if not j or j['sessionID']!=sid or j['state']!='running' or not secrets.compare_digest(nonce,j.get('_nonce','')) or time.monotonic()>j['_lease']:raise HybridError('Snapshot lease invalid')
+            j['_lease']=time.monotonic()+self.lease
             return j['subdirectory']
 
     def update(self,jid,body):
         with self.lock:
             j=self.jobs.get(jid)
-            if not j or j['state']!='running' or not secrets.compare_digest(str(body.get('lease','')),j.get('_nonce','')):raise HybridError('Build lease expired; stop local process')
-            if time.monotonic()>j['_lease'] or time.time()>j['deadline']:j.update(state='failed',error='Build lease expired');raise HybridError('Build lease expired; stop local process')
-            j['_lease']=time.monotonic()+self.lease
-            if body.get('complete'):
+            if not j or not secrets.compare_digest(str(body.get('lease','')),j.get('_nonce','')):
+                raise HybridError('Build lease expired; stop local process')
+            # Allow late result delivery even if the job timed out during a temporary disconnect!
+            if body.get('complete') and j['state'] in ('running', 'failed', 'completed_after_disconnect'):
                 result=body.get('result',{})
                 if not isinstance(result,dict) or len(json.dumps(result).encode())>180000:raise HybridError('Invalid build result')
                 attachments=result.get('attachments',[])
                 if not isinstance(attachments,list) or len(attachments)>8:raise HybridError('Invalid artifacts')
                 for a in attachments:self.gateway.attachment(j['sessionID'],a)
-                j.update(state='completed',result=result)
+                new_state = 'completed' if j['state'] == 'running' else 'completed_after_disconnect'
+                j.update(state=new_state,result=result,error='')
                 if attachments and j.get('artifacts'):
                     with self.gateway.lock:
                         session=self.gateway.get(j['sessionID'])
@@ -163,6 +289,13 @@ class HybridBroker:
                             if user_artifacts:
                                 message.setdefault('attachments',[]).extend(user_artifacts)
                                 self.gateway.save(session)
+                return {'active':True,'recovered':new_state=='completed_after_disconnect','accountProfile':self.gateway.account_profile}
+            if j['state']!='running':
+                raise HybridError('Build lease expired; stop local process')
+            if time.monotonic()>j['_lease'] or time.time()>j['deadline']:
+                j.update(state='failed',error='Build lease expired')
+                raise HybridError('Build lease expired; stop local process')
+            j['_lease']=time.monotonic()+self.lease
             return {'active':True,'accountProfile':self.gateway.account_profile}
 
     def close(self):

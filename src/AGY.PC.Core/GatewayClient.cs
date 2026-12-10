@@ -27,7 +27,10 @@ public sealed class GatewayClient : IDisposable {
     private HttpRequestMessage Request(string path, HttpMethod method, Dictionary<string,string>? query = null) {
         var uri = credentials.Address + "/v1/" + path;
         if (query?.Count > 0) uri += "?" + string.Join('&',query.Select(p => Uri.EscapeDataString(p.Key) + "=" + Uri.EscapeDataString(p.Value)));
-        var request = new HttpRequestMessage(method,uri);
+        var request = new HttpRequestMessage(method,uri) {
+            Version = HttpVersion.Version20,
+            VersionPolicy = HttpVersionPolicy.RequestVersionOrLower
+        };
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer",credentials.Token);
         // Retains the deployed gateway's accepted native-client identity; all network traffic is .NET HttpClient.
         request.Headers.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36 AGY-PC/1.0.0");
@@ -63,8 +66,8 @@ public sealed class GatewayClient : IDisposable {
     public async Task<Attachment> UploadAsync(string sid, string local, CancellationToken ct = default) {
         var info = new FileInfo(local);
         if (!info.Exists || (info.Attributes & FileAttributes.Directory) != 0) throw new InvalidOperationException("请选择存在的普通文件。");
-        if (info.Length > FileRules.MaxFile) throw new InvalidOperationException("单个文件不能超过 25 MiB。");
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromMinutes(5));
+        if (info.Length > FileRules.MaxFile) throw new InvalidOperationException("单个文件不能超过 2 GiB。");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromMinutes(30));
         using var request = Request($"sessions/{Id(sid)}/attachments",HttpMethod.Post,new() { ["name"] = info.Name });
         await using var stream = new FileStream(local,FileMode.Open,FileAccess.Read,FileShare.Read);
         request.Content = new StreamContent(stream); request.Content.Headers.ContentLength = stream.Length;
@@ -74,23 +77,25 @@ public sealed class GatewayClient : IDisposable {
         var payload = await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
         return JsonSerializer.Deserialize<Attachment>(payload,Wire.Json) ?? throw new InvalidDataException("上传响应无效。");
     }
-    public async Task DownloadAsync(string sid, string remote, string destination, CancellationToken ct = default, bool snapshot = false, string? buildId = null, string? lease = null) {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromMinutes(5));
+    public async Task DownloadAsync(string sid, string remote, string destination, CancellationToken ct = default, bool snapshot = false, string? buildId = null, string? lease = null, long scpThreshold = 0, string? targetPlatform = null) {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromMinutes(30));
         var query = new Dictionary<string,string> { ["path"] = remote };
         if (!string.IsNullOrEmpty(buildId)) query["build"] = buildId;
         if (!string.IsNullOrEmpty(lease)) query["lease"] = lease;
+        if (snapshot && scpThreshold > 0) query["scpThreshold"] = scpThreshold.ToString();
+        if (snapshot && !string.IsNullOrEmpty(targetPlatform)) query["platform"] = targetPlatform;
         using var request = Request($"sessions/{Id(sid)}/{(snapshot ? "snapshot" : "files")}",HttpMethod.Get,query);
         request.Headers.Accept.Clear(); request.Headers.Accept.ParseAdd("*/*");
         using var response = await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,deadline.Token).ConfigureAwait(false);
         await Validate(response,deadline.Token).ConfigureAwait(false);
-        if (response.Content.Headers.ContentLength > FileRules.MaxFile) throw new InvalidDataException("下载文件超过 25 MiB。");
+        if (response.Content.Headers.ContentLength > FileRules.MaxFile) throw new InvalidDataException("下载文件超过 2 GiB。");
         var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".partial";
         try {
             await using (var target = new FileStream(temporary,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
                 await using var source = await response.Content.ReadAsStreamAsync(deadline.Token).ConfigureAwait(false);
                 var buffer = new byte[65536]; long total = 0; int count;
                 while ((count = await source.ReadAsync(buffer,deadline.Token).ConfigureAwait(false)) != 0) {
-                    total += count; if (total > FileRules.MaxFile) throw new InvalidDataException("下载文件超过 25 MiB。");
+                    total += count; if (total > FileRules.MaxFile) throw new InvalidDataException("下载文件超过 2 GiB。");
                     await target.WriteAsync(buffer.AsMemory(0,count),deadline.Token).ConfigureAwait(false);
                 }
                 if (response.Content.Headers.ContentLength is long expected && total != expected) throw new IOException("下载中断，文件尚未保存。");

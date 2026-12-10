@@ -76,9 +76,11 @@ internal sealed class MainWindow : Window {
     private string signature = "", session = "", appliedTheme = "", renderedSessionId = "", renderedPresentation = "";
     private readonly List<(string Fingerprint, UIElement Element)> renderedMessageCache = [];
     private static readonly System.Text.RegularExpressions.Regex MarkdownLinkRegex = new(@"!?\[([^\]\n]{1,1024})\]\(([^\)\n]{1,8192})\)", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
-    private static readonly System.Text.RegularExpressions.Regex MarkdownInlineTokenRegex = new(@"(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
+    private static readonly System.Text.RegularExpressions.Regex MarkdownInlineTokenRegex = new(@"(?<link>!?\[(?<label>[^\]\n]{1,1024})\]\((?<url>[^\)\n]{1,8192})\))|(?<code>`[^`\n]+`)|(?<bold>\*\*[^*\n]+\*\*)|(?<strike>~~[^~\n]+~~)|(?<italic>\*[^*\n]+\*)|(?<bareurl>https?://[^\s<>\)\]]+)", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
     private static readonly System.Text.RegularExpressions.Regex MarkdownListLineRegex = new(@"^(\s*)([-*+]|\d+\.)\s+(.*)$", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
     private static readonly System.Text.RegularExpressions.Regex MarkdownListPrefixRegex = new(@"^(\s*)([-*+]|\d+\.)\s+", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
+    private static readonly System.Text.RegularExpressions.Regex MarkdownHrRegex = new(@"^\s*([-*_])\s*\1\s*\1[\s\1]*$", System.Text.RegularExpressions.RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
+    private int activeBackgroundOps;
     private readonly UIElement login, chat, skillsPage, settings;
 
     public MainWindow(Workspace work, bool uiCheck) {
@@ -147,7 +149,7 @@ internal sealed class MainWindow : Window {
         steerBtn.CornerRadius = new CornerRadius(15);
         ToolTipService.SetToolTip(steerBtn, "立即按新输入的方向引导当前对话（Ctrl+Shift+Enter）");
 
-        stop = Ui.ToolbarButton("停止", Symbol.Stop, "停止当前生成", () => Run(work.StopAsync));
+        stop = Ui.ToolbarButton("停止", Symbol.Stop, "停止当前生成", () => RunNonBlocking(work.StopAsync));
         stop.Height = 30;
         stop.MinHeight = 30;
         stop.BorderThickness = new Thickness(0);
@@ -371,10 +373,45 @@ internal sealed class MainWindow : Window {
                 Render();
             });
         };
+        work.LocalUacConfirmHandler = (job, risks) => {
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            DispatcherQueue.TryEnqueue(async () => {
+                try {
+                    var body = Ui.Stack(
+                        Ui.Text("检测到 AI 正在请求在 Windows 本机执行高危/系统级命令：", 13.5),
+                        Ui.Caption("风险类型：" + string.Join(" · ", risks)),
+                        Ui.Text("模型理由：" + (string.IsNullOrWhiteSpace(job.UacReason) ? "（未提供理由）" : job.UacReason), 13),
+                        new TextBox {
+                            Text = job.Command,
+                            IsReadOnly = true,
+                            TextWrapping = TextWrapping.Wrap,
+                            FontFamily = new FontFamily("Cascadia Code, Consolas, monospace"),
+                            MaxHeight = 140
+                        });
+                    var res = await DialogAsync("Windows UAC 安全拦截确认", body, "批准执行（仅此一次）");
+                    tcs.TrySetResult(res == ContentDialogResult.Primary);
+                } catch {
+                    tcs.TrySetResult(false);
+                }
+            });
+            return tcs.Task;
+        };
         root.Loaded += (_, _) => {
             SyncTitleBar();
             if (uiCheck) { _ = CaptureThemesAsync(); return; }
-            if (work.SavedConnection is { } saved) Run(() => work.ConnectAsync(saved));
+            if (work.SavedConnection is { } saved) {
+                RunNonBlocking(async () => {
+                    for (int attempt = 0; attempt < 12 && !work.Connected; attempt++) {
+                        try {
+                            await work.ConnectAsync(saved);
+                            return;
+                        } catch (Exception ex) {
+                            if (attempt == 11) { Error(ex); return; }
+                            await Task.Delay(TimeSpan.FromSeconds(Math.Min(15, 3 + attempt * 2)));
+                        }
+                    }
+                });
+            }
         };
         Closed += (_, _) => { FlushDraft(persistImmediately: true); builds.Cancel(); work.Dispose(); };
         Render();
@@ -1133,6 +1170,27 @@ internal sealed class MainWindow : Window {
         try { await action(); } catch (Exception error) { Error(error); } finally { busy = false; Render(); }
     }
 
+    internal async void RunNonBlocking(Func<Task> action) {
+        Interlocked.Increment(ref activeBackgroundOps);
+        progress.IsActive = true;
+        try {
+            await action();
+        } catch (Exception error) {
+            Error(error);
+        } finally {
+            Interlocked.Decrement(ref activeBackgroundOps);
+            progress.IsActive = busy || loadingSession || Volatile.Read(ref activeBackgroundOps) > 0;
+        }
+    }
+
+    internal async void RunApprovalAction(Func<Task> action) {
+        try {
+            await Task.Run(action);
+        } catch (Exception error) {
+            DispatcherQueue.TryEnqueue(() => Error(error));
+        }
+    }
+
     internal void Error(Exception error) {
         notice.Title = "操作未完成";
         notice.Message = error is OperationCanceledException ? "操作已取消或超时；不会自动重发任务。" : error.Message;
@@ -1160,7 +1218,7 @@ internal sealed class MainWindow : Window {
             steerBtn.Visibility = Visibility.Visible;
             steerBtn.IsEnabled = canAct && (hasInput || work.Queue.Count > 0);
             stop.Visibility = Visibility.Visible;
-            stop.IsEnabled = !busy;
+            stop.IsEnabled = true;
             composer.PlaceholderText = ctrlOnly ? "运行中：按 Ctrl+Enter 排队，Ctrl+Shift+Enter 引导，或点「顺便问一句」…" : "运行中：按 Enter 排队，Ctrl+Shift+Enter 引导，或点「顺便问一句」…";
         } else {
             send.Visibility = Visibility.Visible;
@@ -1315,7 +1373,7 @@ internal sealed class MainWindow : Window {
         try {
             login.Visibility = work.Connected ? Visibility.Collapsed : Visibility.Visible;
             shell.View.Visibility = work.Connected ? Visibility.Visible : Visibility.Collapsed;
-            progress.IsActive = busy || loadingSession;
+            progress.IsActive = busy || loadingSession || Volatile.Read(ref activeBackgroundOps) > 0;
             connection.Text = uiCheck && work.Connected ? "离线预览 · 示例数据" : (busy || loadingSession) ? "正在处理…" : work.ConnectionLabel;
             shell.SetConnectionTone(
                 !work.Connected || work.ConnectionLabel.Contains("中断") || work.ConnectionLabel.Contains("失败") ? "error"
@@ -1432,16 +1490,7 @@ internal sealed class MainWindow : Window {
 
             approvals.Children.Clear();
             foreach (var approval in work.Selected?.Approvals ?? []) {
-                var details = new Expander {
-                    Header = "查看实际参数 · 仅批准这一次",
-                    HorizontalAlignment = HorizontalAlignment.Stretch,
-                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                    Content = new TextBox { Text = approval.Parameters.ToString(), IsReadOnly = true, TextWrapping = TextWrapping.Wrap, MaxHeight = 150 }
-                };
-                var row = Ui.Inline(
-                    Ui.Button("拒绝", () => Run(() => work.AnswerAsync(approval, false))),
-                    Ui.Button("允许这一次", () => Run(() => work.AnswerAsync(approval, true)), true));
-                approvals.Children.Add(Ui.Card(Ui.Stack(Ui.Title("等待审批 · " + approval.Tool, 15), details, row), 14, 12));
+                approvals.Children.Add(BuildApprovalOrQuestionCard(approval));
             }
 
             referenceScroll.Visibility = references.Children.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -1525,30 +1574,192 @@ internal sealed class MainWindow : Window {
             CornerRadius = new CornerRadius(8)
         };
         var fallback = new CheckBox { Content = "DoH 不可达时自动回退至系统 DNS", IsChecked = current.SystemFallback };
+        var scpCurrent = work.Scp;
+        var scpEnable = new ToggleSwitch {
+            Header = "大文件 SCP 直传（超过阈值自动通过 OpenSSH scp 对拷）",
+            IsOn = scpCurrent.Enabled,
+            OnContent = work.ScpAvailable ? "已启用 · 检测到系统 scp.exe" : "已启用 · 未检测到 scp.exe",
+            OffContent = "仅使用 HTTP 流式传输（支持最大 2 GiB）"
+        };
+        var scpHost = new TextBox { Header = "SCP 服务器地址", PlaceholderText = work.Status?.Scp?.Host ?? "例如 192.168.1.10 或 server.example.com", Text = scpCurrent.Host, CornerRadius = new CornerRadius(8) };
+        var scpPort = new TextBox { Header = "SSH 端口", PlaceholderText = "22", Text = (scpCurrent.Port > 0 ? scpCurrent.Port : 22).ToString(), CornerRadius = new CornerRadius(8) };
+        var scpUser = new TextBox { Header = "SSH 用户名", PlaceholderText = work.Status?.Scp?.User ?? "ubuntu", Text = scpCurrent.Username, CornerRadius = new CornerRadius(8) };
+        var scpKey = new TextBox { Header = "私钥文件路径（可选，默认使用系统 SSH 配置）", PlaceholderText = @"C:\Users\你\.ssh\id_ed25519", Text = scpCurrent.IdentityFile, CornerRadius = new CornerRadius(8) };
+        var scpThreshold = new TextBox { Header = "大文件分流阈值（MiB）", PlaceholderText = "25", Text = Math.Max(1, scpCurrent.ThresholdMB).ToString(), CornerRadius = new CornerRadius(8) };
         void SyncNetControls() {
             provider.IsEnabled = customUrl.IsEnabled = fallback.IsEnabled = enable.IsOn;
+            scpHost.IsEnabled = scpPort.IsEnabled = scpUser.IsEnabled = scpKey.IsEnabled = scpThreshold.IsEnabled = scpEnable.IsOn;
         }
         SyncNetControls();
         enable.Toggled += (_, _) => SyncNetControls();
-        var dialog = new ContentDialog {
-            XamlRoot = root.XamlRoot,
-            Title = "网络链路与 DNS 设置",
-            PrimaryButtonText = work.Connected ? "保存并重新连接" : "保存",
-            CloseButtonText = "取消",
-            DefaultButton = ContentDialogButton.Primary,
+        scpEnable.Toggled += (_, _) => SyncNetControls();
+        var dialogContent = new ScrollViewer {
+            MaxHeight = 520,
             Content = Ui.Stack(
                 proxyBox,
                 enable,
                 provider,
                 customUrl,
-                fallback)
+                fallback,
+                Ui.Divider(),
+                scpEnable,
+                Ui.Pair(scpHost, scpPort),
+                Ui.Pair(scpUser, scpThreshold),
+                scpKey)
+        };
+        var dialog = new ContentDialog {
+            XamlRoot = root.XamlRoot,
+            Title = "网络链路、DNS 与 SCP 大文件直传设置",
+            PrimaryButtonText = work.Connected ? "保存并重新连接" : "保存",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            Content = dialogContent
         };
         if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
         var selectedProvider = provider.SelectedItem as string ?? "Cloudflare";
         var customUrlText = string.IsNullOrWhiteSpace(customUrl.Text) ? null : customUrl.Text.Trim();
         var proxyUrlText = string.IsNullOrWhiteSpace(proxyBox.Text) ? null : proxyBox.Text.Trim();
         work.SetNetwork(new(enable.IsOn, selectedProvider, fallback.IsChecked == true, customUrlText, proxyUrlText));
+        var parsedPort = int.TryParse(scpPort.Text.Trim(), out var p) && p is > 0 and <= 65535 ? p : 22;
+        var parsedThreshold = int.TryParse(scpThreshold.Text.Trim(), out var th) && th >= 1 ? th : 25;
+        work.SetScp(new ScpSettings(scpEnable.IsOn, scpHost.Text.Trim(), parsedPort, scpUser.Text.Trim(), scpKey.Text.Trim(), parsedThreshold));
         if (work.Connected && work.SavedConnection is { } saved) await work.ConnectAsync(saved);
+    }
+
+    private UIElement BuildApprovalOrQuestionCard(Approval approval) {
+        if (approval.IsUacQuestion) {
+            var headerRow = Ui.Inline(
+                Ui.FluentGlyph("\uE72E", 16),
+                Ui.Title(string.IsNullOrWhiteSpace(approval.Title) ? "Windows UAC 危险操作审批" : approval.Title, 15));
+            var items = new List<UIElement> { headerRow };
+            if (!string.IsNullOrWhiteSpace(approval.Question)) {
+                items.Add(Ui.Text(approval.Question, 13.5));
+            }
+            if (approval.Risks is { Length: > 0 }) {
+                var riskChips = approval.Risks.Select(r => {
+                    var lbl = Ui.Text(r, 11.5);
+                    lbl.FontWeight = new Windows.UI.Text.FontWeight(600);
+                    lbl.Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 217, 119, 6));
+                    return (UIElement)Ui.Surface(lbl, "LayerFillColorAltBrush", new Thickness(8, 3, 8, 3), 999);
+                }).ToArray();
+                items.Add(Ui.Wrap(6, 6, riskChips));
+            }
+            var reasonTitle = Ui.Caption("模型给出的执行理由");
+            var reasonText = Ui.Prose(string.IsNullOrWhiteSpace(approval.Reason) ? "（模型未附带说明）" : approval.Reason, 13.5);
+            items.Add(Ui.Surface(Ui.Stack(reasonTitle, reasonText), "LayerFillColorAltBrush", new Thickness(12, 8, 12, 8), 10));
+            var cmd = !string.IsNullOrWhiteSpace(approval.Command) ? approval.Command : approval.Parameters.ToString();
+            items.Add(new TextBox {
+                Header = "待执行的 Windows 命令",
+                Text = cmd,
+                IsReadOnly = true,
+                TextWrapping = TextWrapping.Wrap,
+                FontFamily = new FontFamily("Cascadia Code, Consolas, monospace"),
+                FontSize = 12.5,
+                MaxHeight = 150
+            });
+            var row = Ui.Inline(
+                Ui.Button("拒绝操作", () => RunApprovalAction(() => work.AnswerAsync(approval, false, "用户拒绝了 Windows UAC 审批"))),
+                Ui.Button("批准执行（UAC 仅此一次）", () => RunApprovalAction(() => work.AnswerAsync(approval, true, "用户已批准一次性 Windows UAC 权限")), true));
+            items.Add(row);
+            return Ui.Card(Ui.Stack([..items]), 14, 12);
+        }
+
+        if (approval.IsInteractiveQuestion) {
+            var headerRow = Ui.Inline(
+                Ui.FluentGlyph("\uE897", 16),
+                Ui.Title(string.IsNullOrWhiteSpace(approval.Title) ? "AGY 向你提问" : approval.Title, 15));
+            var stack = new StackPanel { Spacing = 10 };
+            stack.Children.Add(headerRow);
+            var parsedQuestions = ExtractQuestions(approval);
+            var collectors = new List<Func<(string Question, string Answer)>>();
+            int qIndex = 0;
+            foreach (var q in parsedQuestions) {
+                qIndex++;
+                var qStack = new StackPanel { Spacing = 6 };
+                var qTitle = Ui.Text($"{qIndex}. {q.Question}", 13.5);
+                qTitle.FontWeight = new Windows.UI.Text.FontWeight(600);
+                qStack.Children.Add(qTitle);
+                var customBox = new TextBox { PlaceholderText = "其他 / 补充说明（可选）", CornerRadius = new CornerRadius(8), FontSize = 12.5 };
+                if (q.IsMultiSelect) {
+                    var checks = new List<CheckBox>();
+                    foreach (var opt in q.Options) {
+                        var cb = new CheckBox { Content = opt };
+                        checks.Add(cb);
+                        qStack.Children.Add(cb);
+                    }
+                    qStack.Children.Add(customBox);
+                    var capturedQ = q.Question;
+                    collectors.Add(() => {
+                        var selected = checks.Where(c => c.IsChecked == true).Select(c => c.Content?.ToString() ?? "").Where(s => s.Length > 0).ToList();
+                        if (!string.IsNullOrWhiteSpace(customBox.Text)) selected.Add(customBox.Text.Trim());
+                        return (capturedQ, string.Join("；", selected));
+                    });
+                } else {
+                    var groupName = $"agy_q_{approval.Id}_{qIndex}";
+                    var radios = new List<RadioButton>();
+                    for (int i = 0; i < q.Options.Length; i++) {
+                        var rb = new RadioButton { Content = q.Options[i], GroupName = groupName, IsChecked = i == 0 };
+                        radios.Add(rb);
+                        qStack.Children.Add(rb);
+                    }
+                    qStack.Children.Add(customBox);
+                    var capturedQ = q.Question;
+                    collectors.Add(() => {
+                        var picked = radios.FirstOrDefault(r => r.IsChecked == true)?.Content?.ToString() ?? "";
+                        var extra = customBox.Text.Trim();
+                        var combined = string.IsNullOrEmpty(extra) ? picked : (string.IsNullOrEmpty(picked) ? extra : $"{picked}（补充：{extra}）");
+                        return (capturedQ, combined);
+                    });
+                }
+                stack.Children.Add(Ui.Surface(qStack, "LayerFillColorAltBrush", new Thickness(12, 10, 12, 10), 10));
+            }
+            if (parsedQuestions.Length == 0) {
+                var fallbackBox = new TextBox { Header = "你的回答", PlaceholderText = "输入你的回复…", CornerRadius = new CornerRadius(8) };
+                stack.Children.Add(fallbackBox);
+                collectors.Add(() => ("提问", fallbackBox.Text.Trim()));
+            }
+            var actions = Ui.Inline(
+                Ui.Button("取消", () => RunApprovalAction(() => work.AnswerAsync(approval, false))),
+                Ui.Button("提交回答", () => RunApprovalAction(() => {
+                    var answers = collectors.Select(fn => fn()).Where(x => !string.IsNullOrWhiteSpace(x.Answer)).ToArray();
+                    var summary = string.Join("\n", answers.Select(a => $"{a.Question}: {a.Answer}"));
+                    return work.AnswerAsync(approval, true, summary);
+                }), true));
+            stack.Children.Add(actions);
+            return Ui.Card(stack, 14, 12);
+        }
+
+        var details = new Expander {
+            Header = "查看实际参数 · 仅批准这一次",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Content = new TextBox { Text = approval.Parameters.ToString(), IsReadOnly = true, TextWrapping = TextWrapping.Wrap, MaxHeight = 150 }
+        };
+        var rowStd = Ui.Inline(
+            Ui.Button("拒绝", () => RunApprovalAction(() => work.AnswerAsync(approval, false))),
+            Ui.Button("允许这一次", () => RunApprovalAction(() => work.AnswerAsync(approval, true)), true));
+        return Ui.Card(Ui.Stack(Ui.Title("等待审批 · " + approval.Tool, 15), details, rowStd), 14, 12);
+    }
+
+    private static QuestionPrompt[] ExtractQuestions(Approval approval) {
+        if (approval.Questions is { Length: > 0 }) return approval.Questions;
+        try {
+            if (approval.Parameters.ValueKind == System.Text.Json.JsonValueKind.Object &&
+                approval.Parameters.TryGetProperty("questions", out var qEl) &&
+                qEl.ValueKind == System.Text.Json.JsonValueKind.Array) {
+                var list = new List<QuestionPrompt>();
+                foreach (var item in qEl.EnumerateArray()) {
+                    var qText = item.TryGetProperty("question", out var qt) ? qt.GetString() ?? "" : "";
+                    var multi = item.TryGetProperty("is_multi_select", out var ms) && ms.ValueKind == System.Text.Json.JsonValueKind.True;
+                    var opts = item.TryGetProperty("options", out var oe) && oe.ValueKind == System.Text.Json.JsonValueKind.Array
+                        ? oe.EnumerateArray().Select(o => o.GetString() ?? "").Where(s => s.Length > 0).ToArray()
+                        : [];
+                    if (!string.IsNullOrWhiteSpace(qText)) list.Add(new(qText, opts, multi));
+                }
+                return [..list];
+            }
+        } catch { }
+        return [];
     }
 
     private static StackPanel RenderDiffBadge(int added, int removed, bool alwaysShowBoth = false, double fontSize = 12) {
@@ -2927,21 +3138,7 @@ internal sealed class MainWindow : Window {
         }
     }
 
-    private static TextBlock RenderMarkdownInlines(string raw, List<(string Label, string Link)> localLinks, double fontSize = 14, bool boldBase = false) {
-        string inlined;
-        try {
-            inlined = MarkdownLinkRegex.Replace(
-                raw,
-                match => {
-                    var label = match.Groups[1].Value;
-                    var link = match.Groups[2].Value;
-                    localLinks.Add((label, link));
-                    return label;
-                });
-        } catch (System.Text.RegularExpressions.RegexMatchTimeoutException) {
-            inlined = raw;
-        }
-
+    private TextBlock RenderMarkdownInlines(string raw, List<(string Label, string Link)> localLinks, double fontSize = 14, bool boldBase = false) {
         var tb = new TextBlock {
             FontSize = fontSize,
             TextWrapping = TextWrapping.Wrap,
@@ -2952,29 +3149,78 @@ internal sealed class MainWindow : Window {
 
         int pos = 0;
         try {
-            foreach (System.Text.RegularExpressions.Match m in MarkdownInlineTokenRegex.Matches(inlined)) {
+            foreach (System.Text.RegularExpressions.Match m in MarkdownInlineTokenRegex.Matches(raw)) {
                 if (m.Index > pos) {
-                    tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(inlined[pos..m.Index]) });
+                    tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(raw[pos..m.Index]) });
                 }
-                var token = m.Value;
-                if (token.StartsWith('`') && token.EndsWith('`') && token.Length > 2) {
+                if (m.Groups["link"].Success) {
+                    var label = m.Groups["label"].Value;
+                    var link = m.Groups["url"].Value.Trim();
+                    localLinks.Add((label, link));
+                    var display = string.IsNullOrWhiteSpace(label) ? link : label;
+                    var hl = new Microsoft.UI.Xaml.Documents.Hyperlink {
+                        UnderlineStyle = Microsoft.UI.Xaml.Documents.UnderlineStyle.Single
+                    };
+                    var capturedLink = link;
+                    var capturedLabel = display;
+                    hl.Click += (_, _) => RunNonBlocking(() => OpenLinkAsync(capturedLink, capturedLabel));
+                    if (display.StartsWith('`') && display.EndsWith('`') && display.Length > 2) {
+                        hl.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
+                            Text = Ui.Sanitize(display[1..^1]),
+                            FontFamily = new FontFamily("Cascadia Code, Consolas, monospace"),
+                            FontWeight = new Windows.UI.Text.FontWeight(600)
+                        });
+                    } else if (display.StartsWith("**") && display.EndsWith("**") && display.Length > 4) {
+                        hl.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
+                            Text = Ui.Sanitize(display[2..^2]),
+                            FontWeight = new Windows.UI.Text.FontWeight(700)
+                        });
+                    } else {
+                        hl.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(display) });
+                    }
+                    tb.Inlines.Add(hl);
+                } else if (m.Groups["bareurl"].Success) {
+                    var url = m.Groups["bareurl"].Value;
+                    var trimmedUrl = url.TrimEnd('.', ',', ';', ':', '!', '?', '）', '。', '，');
+                    var trailing = url[trimmedUrl.Length..];
+                    localLinks.Add((trimmedUrl, trimmedUrl));
+                    var hl = new Microsoft.UI.Xaml.Documents.Hyperlink {
+                        UnderlineStyle = Microsoft.UI.Xaml.Documents.UnderlineStyle.Single
+                    };
+                    var capturedUrl = trimmedUrl;
+                    hl.Click += (_, _) => RunNonBlocking(() => OpenLinkAsync(capturedUrl, capturedUrl));
+                    hl.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(trimmedUrl) });
+                    tb.Inlines.Add(hl);
+                    if (trailing.Length > 0) {
+                        tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(trailing) });
+                    }
+                } else if (m.Groups["code"].Success) {
+                    var token = m.Value;
                     tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
                         Text = Ui.Sanitize(token[1..^1]),
                         FontFamily = new FontFamily("Cascadia Code, Consolas, monospace"),
                         FontWeight = new Windows.UI.Text.FontWeight(600)
                     });
-                } else if (token.StartsWith("**") && token.EndsWith("**") && token.Length > 4) {
+                } else if (m.Groups["bold"].Success) {
+                    var token = m.Value;
                     tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
                         Text = Ui.Sanitize(token[2..^2]),
                         FontWeight = new Windows.UI.Text.FontWeight(700)
                     });
-                } else if (token.StartsWith('*') && token.EndsWith('*') && token.Length > 2) {
+                } else if (m.Groups["strike"].Success) {
+                    var token = m.Value;
+                    tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
+                        Text = Ui.Sanitize(token[2..^2]),
+                        TextDecorations = Windows.UI.Text.TextDecorations.Strikethrough
+                    });
+                } else if (m.Groups["italic"].Success) {
+                    var token = m.Value;
                     tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
                         Text = Ui.Sanitize(token[1..^1]),
                         FontStyle = Windows.UI.Text.FontStyle.Italic
                     });
                 } else {
-                    tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(token) });
+                    tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(m.Value) });
                 }
                 pos = m.Index + m.Length;
             }
@@ -2982,8 +3228,8 @@ internal sealed class MainWindow : Window {
             tb.Inlines.Clear();
             pos = 0;
         }
-        if (pos < inlined.Length) {
-            tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(inlined[pos..]) });
+        if (pos < raw.Length) {
+            tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = Ui.Sanitize(raw[pos..]) });
         }
         return tb;
     }
@@ -3011,7 +3257,7 @@ internal sealed class MainWindow : Window {
         return aligns;
     }
 
-    private static UIElement RenderMarkdownTable(string[] headers, TextAlignment[] alignments, List<string[]> rows, List<(string Label, string Link)> localLinks) {
+    private UIElement RenderMarkdownTable(string[] headers, TextAlignment[] alignments, List<string[]> rows, List<(string Label, string Link)> localLinks) {
         int cols = Math.Max(headers.Length, alignments.Length);
         var grid = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
         for (int c = 0; c < cols; c++) {
@@ -3326,27 +3572,43 @@ internal sealed class MainWindow : Window {
     }
 
     internal async Task UploadAsync() {
-        var picker = new FileOpenPicker();
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
-        picker.FileTypeFilter.Add("*");
-        var picked = await picker.PickMultipleFilesAsync();
-        if (picked.Count > 8) throw new InvalidOperationException("每批最多 8 个文件。");
-        foreach (var item in picked) await work.UploadAsync(item.Path, true);
+        string[] paths;
+        try {
+            var picker = new FileOpenPicker();
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+            picker.FileTypeFilter.Add("*");
+            var picked = await picker.PickMultipleFilesAsync();
+            paths = picked.Select(p => p.Path).ToArray();
+        } catch (Exception ex) when (ex is UnauthorizedAccessException or System.Runtime.InteropServices.COMException) {
+            paths = NativeFileDialogs.PickOpenFiles(WinRT.Interop.WindowNative.GetWindowHandle(this));
+        }
+        if (paths.Length == 0) return;
+        if (paths.Length > 8) throw new InvalidOperationException("每批最多 8 个文件。");
+        foreach (var path in paths) await work.UploadAsync(path, true).ConfigureAwait(false);
     }
 
     internal async Task<string?> PickFolderAsync() {
-        var picker = new FolderPicker();
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
-        picker.FileTypeFilter.Add("*");
-        return (await picker.PickSingleFolderAsync())?.Path;
+        try {
+            var picker = new FolderPicker();
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+            picker.FileTypeFilter.Add("*");
+            return (await picker.PickSingleFolderAsync())?.Path;
+        } catch (Exception ex) when (ex is UnauthorizedAccessException or System.Runtime.InteropServices.COMException) {
+            return NativeFileDialogs.PickFolder(WinRT.Interop.WindowNative.GetWindowHandle(this));
+        }
     }
 
-    internal async Task SaveRemoteAsync(string path, string name) {
-        var picker = new FileSavePicker { SuggestedFileName = FileRules.SafeName(name) };
-        WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
-        picker.FileTypeChoices.Add("文件", new List<string> { Path.GetExtension(name) is { Length: > 0 } ext ? ext : ".bin" });
-        var file = await picker.PickSaveFileAsync();
-        if (file is not null) await work.DownloadAsync(path, file.Path);
+    internal async Task SaveRemoteAsync(string path, string name, long? knownSize = null) {
+        string? destPath;
+        try {
+            var picker = new FileSavePicker { SuggestedFileName = FileRules.SafeName(name) };
+            WinRT.Interop.InitializeWithWindow.Initialize(picker, WinRT.Interop.WindowNative.GetWindowHandle(this));
+            picker.FileTypeChoices.Add("文件", new List<string> { Path.GetExtension(name) is { Length: > 0 } ext ? ext : ".bin" });
+            destPath = (await picker.PickSaveFileAsync())?.Path;
+        } catch (Exception ex) when (ex is UnauthorizedAccessException or System.Runtime.InteropServices.COMException) {
+            destPath = NativeFileDialogs.PickSaveFile(WinRT.Interop.WindowNative.GetWindowHandle(this), FileRules.SafeName(name));
+        }
+        if (!string.IsNullOrEmpty(destPath)) await work.DownloadAsync(path, destPath, knownSize).ConfigureAwait(false);
     }
 
     private async Task MentionAsync() {

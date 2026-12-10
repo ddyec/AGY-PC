@@ -55,6 +55,7 @@ public static class NetworkTransport {
     }
     private static bool LocalHost(string host) => host.Equals("localhost",StringComparison.OrdinalIgnoreCase)
         || host.EndsWith(".localhost",StringComparison.OrdinalIgnoreCase) || host.EndsWith(".local",StringComparison.OrdinalIgnoreCase)
+        || host.EndsWith(".ts.net",StringComparison.OrdinalIgnoreCase)
         || !host.Contains('.');
     private static IWebProxy ResolveProxy(NetworkSettings settings, IWebProxy? explicitProxy) {
         if (explicitProxy is not null) return explicitProxy;
@@ -69,15 +70,19 @@ public static class NetworkTransport {
         settings.Validate();
         var effectiveProxy = ResolveProxy(settings, proxy);
         var hasCustomDoh = !string.IsNullOrWhiteSpace(settings.CustomUrl);
-        var useProxy = !string.Equals(settings.ProxyUrl?.Trim(), "direct", StringComparison.OrdinalIgnoreCase)
+        var useProxy = !LocalHost(origin.IdnHost)
+            && !string.Equals(settings.ProxyUrl?.Trim(), "direct", StringComparison.OrdinalIgnoreCase)
             && !(hasCustomDoh && string.IsNullOrWhiteSpace(settings.ProxyUrl) && proxy is null);
         var transport = new SocketsHttpHandler {
             AllowAutoRedirect = false,
             UseCookies = false,
             AutomaticDecompression = DecompressionMethods.All,
             ConnectTimeout = TimeSpan.FromSeconds(10),
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(2),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(60),
+            PooledConnectionIdleTimeout = TimeSpan.FromMinutes(15),
+            KeepAlivePingPolicy = HttpKeepAlivePingPolicy.Always,
+            KeepAlivePingDelay = TimeSpan.FromSeconds(20),
+            KeepAlivePingTimeout = TimeSpan.FromSeconds(10),
             EnableMultipleHttp2Connections = true,
             UseProxy = useProxy,
             Proxy = useProxy ? effectiveProxy : null
@@ -124,9 +129,19 @@ public static class NetworkTransport {
         };
         return new OwnedTransport(transport,resolver);
     }
+    private static void ConfigureKeepAlive(Socket socket) {
+        socket.NoDelay = true;
+        try {
+            socket.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 20);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
+            socket.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 4);
+        } catch { }
+    }
     private static async ValueTask<Stream> OpenSystemAsync(DnsEndPoint endpoint,CancellationToken ct) {
         if (IPAddress.TryParse(endpoint.Host, out var literalIp)) {
-            var directSocket = new Socket(literalIp.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            var directSocket = new Socket(literalIp.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            ConfigureKeepAlive(directSocket);
             try { await directSocket.ConnectAsync(new IPEndPoint(literalIp, endpoint.Port), ct); return new NetworkStream(directSocket, true); }
             catch { directSocket.Dispose(); throw; }
         }
@@ -137,21 +152,24 @@ public static class NetworkTransport {
         if (resolved.Length > 0) {
             return await OpenAsync(resolved, endpoint.Port, ct);
         }
-        var socket = new Socket(SocketType.Stream,ProtocolType.Tcp) { NoDelay=true };
+        var socket = new Socket(SocketType.Stream,ProtocolType.Tcp);
+        ConfigureKeepAlive(socket);
         try { await socket.ConnectAsync(endpoint,ct); return new NetworkStream(socket,true); }
         catch { socket.Dispose(); throw; }
     }
     private static async ValueTask<Stream> OpenAsync(IPAddress[] addresses,int port,CancellationToken ct) {
         var ordered = addresses.OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1).ToArray();
         if (ordered.Length == 1) {
-            var single = new Socket(ordered[0].AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            var single = new Socket(ordered[0].AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            ConfigureKeepAlive(single);
             try { await single.ConnectAsync(new IPEndPoint(ordered[0], port), ct); return new NetworkStream(single, true); }
             catch { single.Dispose(); throw; }
         }
         Exception? lastError = null;
         for (var i = 0; i < ordered.Length; i++) {
             var addr = ordered[i];
-            var candidate = new Socket(addr.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+            var candidate = new Socket(addr.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            ConfigureKeepAlive(candidate);
             using var stepCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
             if (i < ordered.Length - 1) stepCts.CancelAfter(TimeSpan.FromMilliseconds(2200));
             try {

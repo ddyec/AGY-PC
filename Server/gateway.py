@@ -26,9 +26,11 @@ from approvals import ApprovalBridge
 from followups import Followups
 
 MAX_BODY = 256 * 1024
-MAX_FILE = 25 * 1024 * 1024
+MAX_FILE = 2 * 1024 * 1024 * 1024
+LARGE_FILE_THRESHOLD = 25 * 1024 * 1024
+MAX_SNAPSHOT_ENTRIES = 50000
 MAX_ATTACHMENTS = 8
-MAX_TOTAL = 50 * 1024 * 1024
+MAX_TOTAL = 2 * 1024 * 1024 * 1024
 
 
 class Failure(Exception):
@@ -358,7 +360,7 @@ class Gateway:
         if not isinstance(name, str) or not name or len(name) > 255 or any(c in name for c in ("/", "\\", "\r", "\n", "\0")):
             raise Failure(400, "附件名称无效")
         if not 0 <= size <= MAX_FILE:
-            raise Failure(413, "单个附件不能超过 25 MB")
+            raise Failure(413, "单个附件不能超过 2 GiB")
         mime = mime.split(";", 1)[0][:100]
         if not re.fullmatch(r"[\w.+-]+/[\w.+-]+", mime):
             mime = "application/octet-stream"
@@ -460,9 +462,9 @@ class Gateway:
             s["approvals"] = records
             self.save(s)
 
-    def answer_approval(self, sid, rid, decision):
+    def answer_approval(self, sid, rid, decision, answer_data=None):
         if not self.review: raise Failure(503, "审批后端未启用")
-        try: self.review.answer(sid, rid, decision)
+        try: self.review.answer(sid, rid, decision, answer_data=answer_data)
         except ValueError as error: raise Failure(409, str(error))
         return self.get(sid)
 
@@ -1013,13 +1015,13 @@ class Gateway:
             import stat
             metadata = os.fstat(result)
             if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > MAX_FILE:
-                os.close(result); raise Failure(413, "只支持下载 25 MB 内的普通文件")
+                os.close(result); raise Failure(413, "只支持下载 2 GiB 内的普通文件")
             return os.fdopen(result, "rb"), target.name, metadata.st_size
         except OSError: raise Failure(404, "文件不存在、不可读或为符号链接")
         finally:
             for fd in reversed(descriptors): os.close(fd)
 
-    def project_snapshot(self, sid, raw="", allow_running=False):
+    def project_snapshot(self, sid, raw="", allow_running=False, scp_threshold=0, target_platform="", include_media=False):
         import zipfile
         session = self.get(sid)
         if session["running"] and not allow_running: raise Failure(409, "请等待当前任务结束后同步项目")
@@ -1035,8 +1037,12 @@ class Gateway:
         self.open_file(sid, str(target), directory=True)
         relative_root = target.relative_to(cwd)
         excluded = {".git", ".gemini", ".ssh", ".aws", ".codex", ".agents", ".build", ".swiftpm", ".agy-uploads", "node_modules", "bin", "obj", "dist", "build", ".venv", "venv", "__pycache__"}
+        non_windows_exts = {".dmg", ".pkg", ".ipa", ".apk", ".aab"}
+        media_exts = {".mp4", ".mov", ".mkv", ".avi", ".mp3", ".wav", ".flac", ".iso"}
         archive = tempfile.TemporaryFile(mode="w+b")
         total, count = 0, 0
+        scp_files = []
+        skipped_files = []
         queue = [relative_root]
         try:
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as output:
@@ -1049,24 +1055,41 @@ class Gateway:
                         if any(private == candidate or private in candidate.parents for private in [self.directory.resolve()] + ([self.profile_home] if self.profile_home else [])): continue
                         if name in excluded or name.startswith(".env") or name.endswith((".pem", ".key", ".pfx", ".p12")): continue
                         count += 1
-                        if count > 5000: raise Failure(413, "项目快照最多 5000 项，请选择更小的项目目录")
+                        if count > MAX_SNAPSHOT_ENTRIES: raise Failure(413, f"项目快照最多 {MAX_SNAPSHOT_ENTRIES} 项，请选择更小的项目目录")
                         relative = directory/name
+                        arcname = relative.relative_to(relative_root).as_posix()
                         if entry["directory"]:
                             queue.append(relative)
-                            output.writestr(relative.relative_to(relative_root).as_posix()+"/", b"")
+                            output.writestr(arcname+"/", b"")
                         else:
-                            stream, _, size = self.open_file(sid, str(cwd/relative))
+                            full_remote = str(cwd/relative)
+                            ext = Path(name).suffix.lower()
+                            fsize = entry.get("size", 0)
+                            # Keep client-specific / large media files on the server only when syncing to Windows.
+                            if target_platform == "windows" and not include_media:
+                                if ext in non_windows_exts or (ext in media_exts and fsize >= LARGE_FILE_THRESHOLD):
+                                    skipped_files.append({"relative": arcname, "size": fsize, "reason": "client-specific-or-media"})
+                                    continue
+                            if scp_threshold and fsize >= scp_threshold:
+                                scp_files.append({"relative": arcname, "remotePath": full_remote, "size": fsize})
+                                continue
+                            stream, _, size = self.open_file(sid, full_remote)
                             with stream:
                                 total += size
-                                if total > MAX_FILE: raise Failure(413, "项目快照最多 25 MiB，请选择更小的项目目录")
-                                with output.open(relative.relative_to(relative_root).as_posix(), "w") as destination:
+                                if total > MAX_FILE: raise Failure(413, "项目快照最多 2 GiB，请选择更小的项目目录或启用 SCP 大文件直传")
+                                with output.open(arcname, "w") as destination:
                                     left = size
                                     while left:
                                         chunk = stream.read(min(65536, left))
                                         if not chunk: raise Failure(409, "项目文件正在变化，请停止编辑后重新同步")
                                         destination.write(chunk); left -= len(chunk)
+                if scp_files:
+                    manifest = {"version": 1, "thresholdBytes": scp_threshold, "files": scp_files}
+                    output.writestr(".agy-scp-manifest.json", json.dumps(manifest, ensure_ascii=False).encode("utf-8"))
+                if skipped_files:
+                    output.writestr(".agy-skipped-files.json", json.dumps({"files": skipped_files}, ensure_ascii=False).encode("utf-8"))
             size = archive.tell()
-            if size > MAX_FILE: raise Failure(413, "项目快照 ZIP 超过 25 MiB")
+            if size > MAX_FILE: raise Failure(413, "项目快照 ZIP 超过 2 GiB")
             archive.seek(0)
             return archive, "project-snapshot.zip", size
         except BaseException:
@@ -1111,13 +1134,14 @@ class Handler(BaseHTTPRequestHandler):
             upload = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/attachments", path)
             if self.command == "POST" and upload:
                 self.close_connection = True
+                self.connection.settimeout(300)
                 try:
                     size = int(self.headers.get("Content-Length", "-1"))
                 except ValueError:
                     raise Failure(400, "无效附件长度")
                 if not 0 <= size <= MAX_FILE:
                     self.close_connection = True
-                    raise Failure(413, "单个附件不能超过 25 MB")
+                    raise Failure(413, "单个附件不能超过 2 GiB")
                 value = gateway.upload(upload[1], query.get("name", [""])[0], self.headers.get("Content-Type", "application/octet-stream"), self.rfile, size)
                 return self.respond(201, value)
             body = {}
@@ -1136,10 +1160,20 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError, UnicodeError):
                     raise Failure(400, "无效 JSON")
             if self.command == "GET" and path == "/v1/status":
+                scp_meta = None
+                if os.environ.get("AGY_SCP_HOST"):
+                    scp_meta = {
+                        "host": os.environ.get("AGY_SCP_HOST", ""),
+                        "port": int(os.environ.get("AGY_SCP_PORT", "22") or "22"),
+                        "user": os.environ.get("AGY_SCP_USER", os.environ.get("USER", "ubuntu")),
+                    }
                 return self.respond(200, {"name": "AGY", "version": 1, "roots": list(map(str, gateway.roots)),
                                           "defaultModel": gateway.default_model, "conversationScope": "gateway",
                                           "accountProfile": gateway.account_profile,
-                                          "capabilities": {"separateEffort": True, "nativeApprovals": gateway.review is not None, "artifacts": True, "fileBrowser": True, "directoryMentions": True, "projectSnapshots": True, "aiHybridBuilds": True, "queue": True, "steering": gateway.review is not None, "autoMode": True, "additionalDirs": True, "sandbox": True, "cliHistory": True, "customAgent": True, "incrementalSync": True}})
+                                          "maxFileBytes": MAX_FILE,
+                                          "largeFileThresholdBytes": LARGE_FILE_THRESHOLD,
+                                          "scp": scp_meta,
+                                          "capabilities": {"separateEffort": True, "nativeApprovals": gateway.review is not None, "artifacts": True, "fileBrowser": True, "directoryMentions": True, "projectSnapshots": True, "aiHybridBuilds": True, "queue": True, "steering": gateway.review is not None, "autoMode": True, "additionalDirs": True, "sandbox": True, "cliHistory": True, "customAgent": True, "incrementalSync": True, "largeFileSync": True, "scpTransfer": True, "uacApprovals": gateway.review is not None, "interactiveQuestions": gateway.review is not None}})
             if self.command == "GET" and path == "/v1/conversations":
                 try:
                     limit = int(query.get("limit", ["50"])[0])
@@ -1174,7 +1208,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, gateway.followups.change(inbox[1], inbox[2], "cancel" if self.command=="DELETE" else body.get("action")))
             approval = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/approvals/([a-f0-9-]{36})", path)
             if approval and self.command == "POST":
-                return self.respond(200, gateway.answer_approval(approval[1], approval[2], body.get("decision")))
+                answer_data = body.get("answer", body.get("answers", body.get("note")))
+                return self.respond(200, gateway.answer_approval(approval[1], approval[2], body.get("decision"), answer_data=answer_data))
             if self.command == "GET" and path == "/v1/workspace":
                 return self.respond(200, gateway.list_files(cwd=query.get("cwd", [str(gateway.roots[0])])[0], path=query.get("path", [""])[0]))
             listing = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/entries", path)
@@ -1182,6 +1217,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(200, gateway.list_files(listing[1], query.get("scope", ["workspace"])[0], query.get("path", [""])[0]))
             artifact = re.fullmatch(r"/v1/sessions/([a-f0-9-]{36})/(files|snapshot)", path)
             if artifact and self.command == "GET":
+                self.connection.settimeout(300)
                 live_build = False
                 if artifact[2] == "snapshot" and query.get("build"):
                     try:
@@ -1189,7 +1225,13 @@ class Handler(BaseHTTPRequestHandler):
                         if Path(query.get("path",[""])[0] or ".") != Path(subtree): raise HybridError("Snapshot path differs from approved build project")
                         live_build = True
                     except HybridError as error: raise Failure(409,str(error))
-                stream, name, size = (gateway.project_snapshot(artifact[1], query.get("path", [""])[0],allow_running=live_build) if artifact[2] == "snapshot" else gateway.open_file(artifact[1], query.get("path", [""])[0]))
+                try:
+                    scp_threshold = max(0, int(query.get("scpThreshold", ["0"])[0]))
+                except (ValueError, TypeError, IndexError):
+                    scp_threshold = 0
+                target_platform = query.get("platform", [""])[0].lower()
+                include_media = query.get("includeMedia", ["0"])[0] == "1"
+                stream, name, size = (gateway.project_snapshot(artifact[1], query.get("path", [""])[0], allow_running=live_build, scp_threshold=scp_threshold, target_platform=target_platform, include_media=include_media) if artifact[2] == "snapshot" else gateway.open_file(artifact[1], query.get("path", [""])[0]))
                 with stream:
                     self.send_response(200)
                     self.send_header("Content-Type", mimetypes.guess_type(name)[0] or "application/octet-stream")

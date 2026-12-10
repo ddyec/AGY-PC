@@ -6,6 +6,11 @@ $ErrorActionPreference='Stop'
 if ($env:OS -ne 'Windows_NT') { throw 'WinUI 的完整构建需要 Windows，不能在 WSL / Linux 中执行。' }
 Set-Location (Split-Path $PSScriptRoot -Parent)
 $env:DOTNET_CLI_TELEMETRY_OPTOUT='1'
+$cachedDotnetDir=Join-Path $env:LOCALAPPDATA 'AGY-PC\BuildTools\dotnet-10.0.403'
+if (Test-Path (Join-Path $cachedDotnetDir 'dotnet.exe')) {
+    $env:DOTNET_ROOT=$cachedDotnetDir
+    $env:PATH="$cachedDotnetDir;$env:PATH"
+}
 Get-Command dotnet -ErrorAction Stop | Out-Null
 $platform=if ($Runtime -eq 'win-arm64') { 'ARM64' } else { 'x64' }
 dotnet run --project tests/AGY.PC.Tests -c Release
@@ -26,6 +31,12 @@ if (-not $SkipUiCheck) {
 Copy-Item README.md "$output/使用说明.md" -Force
 Copy-Item THIRD_PARTY_NOTICES.md $output -Force
 Copy-Item docs/licenses -Destination $output -Recurse -Force
+# Strip unused WinUI/WinAppSDK satellite locale folders (keep only zh-CN, zh-Hans, en-US)
+$keepDirs = @('zh-CN','zh-Hans','en-US','Assets','Microsoft.UI.Xaml','runtimes','licenses','ui-check')
+Get-ChildItem -LiteralPath $output -Directory | Where-Object {
+    $_.Name -notin $keepDirs -and ($_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$')
+} | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath $output -Filter '*.pdb' -File | Remove-Item -Force -ErrorAction SilentlyContinue
 $archive=Join-Path (Get-Location) "dist/AGY-PC-2.0.0-beta.14-$Runtime.zip"
 if (Test-Path $archive) { Remove-Item $archive }
 Compress-Archive -Path "$output/*" -DestinationPath $archive

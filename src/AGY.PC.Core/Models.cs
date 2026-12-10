@@ -15,11 +15,12 @@ public sealed record Credentials(string Address, string Token) {
         return new(url.GetLeftPart(UriPartial.Authority), token.Trim());
     }
 }
-public sealed record Capabilities(bool SeparateEffort, bool NativeApprovals, bool Artifacts, bool FileBrowser, bool DirectoryMentions, bool ProjectSnapshots = false, bool AiHybridBuilds = false, bool Queue = false, bool Steering = false, bool AutoMode = false, bool AdditionalDirs = false, bool Sandbox = false, bool CliHistory = false, bool IncrementalSync = false);
-public sealed record DeviceAck(string AccountProfile);
-public sealed record BuildJob(string Id, string SessionID, string Command, string Subdirectory, string[] Artifacts, double Deadline);
+public sealed record Capabilities(bool SeparateEffort, bool NativeApprovals, bool Artifacts, bool FileBrowser, bool DirectoryMentions, bool ProjectSnapshots = false, bool AiHybridBuilds = false, bool Queue = false, bool Steering = false, bool AutoMode = false, bool AdditionalDirs = false, bool Sandbox = false, bool CliHistory = false, bool IncrementalSync = false, bool LargeFileSync = false, bool ScpTransfer = false, bool UacApprovals = false, bool InteractiveQuestions = false);
+public sealed record DeviceAck(string AccountProfile, bool Active = true, bool Recovered = false);
+public sealed record BuildJob(string Id, string SessionID, string Command, string Subdirectory, string[] Artifacts, double Deadline, bool SyncWorkspace = true, string ArtifactDestination = "auto", bool UacApproved = false, string? UacReason = null, string[]? UacRisks = null);
 public sealed record BuildDispatch(BuildJob? Job, string? Lease, string AccountProfile);
-public sealed record GatewayStatus(string Name, int Version, string[] Roots, string DefaultModel, string AccountProfile, Capabilities Capabilities);
+public sealed record ServerScpInfo(string Host, int Port, string User);
+public sealed record GatewayStatus(string Name, int Version, string[] Roots, string DefaultModel, string AccountProfile, Capabilities Capabilities, long? MaxFileBytes = null, long? LargeFileThresholdBytes = null, ServerScpInfo? Scp = null);
 public sealed record ModelVariant(string Id, string Effort);
 public sealed record ModelFamily(string Id, string Name, ModelVariant[] Variants, string[] Efforts, string DefaultEffort) { public override string ToString() => Name; }
 public sealed record ModelInfo(string Id, string Name);
@@ -31,7 +32,27 @@ public sealed record ResponseStep(int Index, string Text, string? Thinking = nul
 public sealed record GuidanceItem(string Id, int Index, string Text);
 public sealed record InboxItem(string Id, string SessionID, string Delivery, string Status, string Text, double CreatedAt, string Error, int AttachmentCount);
 public sealed record ChatMessage(string Id, string Role, string Text, Attachment[]? Attachments, ToolCall[]? Tools, ResponseStep[]? Steps, GuidanceItem[]? Guidance = null, string? FinalText = null);
-public sealed record Approval(string Id, string SessionID, string Tool, JsonElement Parameters, double CreatedAt, double ExpiresAt);
+public sealed record ApprovalOption(string Id, string Label);
+public sealed record QuestionPrompt(string Question, string[] Options, [property: JsonPropertyName("is_multi_select")] bool IsMultiSelect = false);
+public sealed record Approval(
+    string Id,
+    string SessionID,
+    string Tool,
+    JsonElement Parameters,
+    double CreatedAt,
+    double ExpiresAt,
+    string? Kind = null,
+    string? Title = null,
+    string? Question = null,
+    string? Reason = null,
+    string[]? Risks = null,
+    string? Platform = null,
+    string? Command = null,
+    ApprovalOption[]? Options = null,
+    QuestionPrompt[]? Questions = null) {
+    public bool IsUacQuestion => string.Equals(Kind, "uac_question", StringComparison.OrdinalIgnoreCase) || string.Equals(Tool, "windows_uac_approval", StringComparison.OrdinalIgnoreCase);
+    public bool IsInteractiveQuestion => string.Equals(Kind, "question", StringComparison.OrdinalIgnoreCase) || string.Equals(Tool, "ask_question", StringComparison.OrdinalIgnoreCase);
+}
 public sealed record Session(string Id, string Name, string Cwd, string Model, string Mode, double Modified, bool Running,
     string ConversationID, string Error, int Revision, ChatMessage[]? Messages, string? BaseModel, string? Effort, string? ApprovalMode, Approval[]? Approvals, InboxItem[]? Inbox = null) {
     public string DisplayName => FileRules.CleanText(Name) is { Length: > 0 } cleaned ? cleaned : "新会话";
@@ -145,11 +166,21 @@ public static class AgyCatalog {
 }
 public sealed class AppState {
     public NetworkSettings Network { get; set; } = new();
+    public ScpSettings Scp { get; set; } = new();
+    public string DeviceId { get; set; } = "";
     public Credentials? Connection { get; set; }
     public Dictionary<string, ProfileState> Profiles { get; set; } = [];
 }
 public static class FileRules {
-    public const long MaxFile = 25L * 1024 * 1024;
+    public const long MaxFile = 2L * 1024 * 1024 * 1024;
+    public const long LargeFileThreshold = 25L * 1024 * 1024;
+    public const int MaxSnapshotEntries = 50000;
+    public static bool IsWindowsOnlyDeliverable(string filePath) {
+        var ext = Path.GetExtension(filePath).ToLowerInvariant();
+        if (ext is ".exe" or ".msi" or ".msix" or ".appx" or ".dll" or ".pdb" or ".sys" or ".cab") return true;
+        var name = Path.GetFileName(filePath).ToLowerInvariant();
+        return ext == ".zip" && (name.Contains("win-x64") || name.Contains("win-arm64") || name.Contains("windows") || name.Contains("agy-pc"));
+    }
     public static string CleanText(string? value) =>
         string.IsNullOrEmpty(value) ? "" : value.Replace("\uFFFC", "").Replace("\uFFFD", "").Trim();
     public static string PresentationLabel(string value) => value switch {

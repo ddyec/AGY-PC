@@ -282,7 +282,7 @@ internal sealed class FileBrowser {
     }
 
     private async Task DownloadAsync() {
-        if (Selected is { Directory: false } e) await window.SaveRemoteAsync(e.Path, e.Name);
+        if (Selected is { Directory: false } e) await window.SaveRemoteAsync(e.Path, e.Name, e.Size);
     }
 
     public async Task ShowFolderAsync(string absolute) {

@@ -56,8 +56,8 @@ internal sealed class BuildPane {
         this.work = work;
 
         var syncButtons = Ui.Inline(
-            Ui.Action("同步服务器项目到新副本", Symbol.Sync, () => window.Run(SynchronizeAsync)),
-            Ui.Action("选择本机目录", Symbol.Folder, () => window.Run(async () => {
+            Ui.Action("同步服务器项目到新副本", Symbol.Sync, () => window.RunNonBlocking(SynchronizeAsync)),
+            Ui.Action("选择本机目录", Symbol.Folder, () => window.RunNonBlocking(async () => {
                 var selected = await window.PickFolderAsync();
                 if (selected is not null) folder.Text = selected;
             })));
@@ -72,10 +72,10 @@ internal sealed class BuildPane {
         projectSection.Spacing = 14;
 
         var primaryActions = Ui.Inline(
-            Ui.Action("检查并执行", Symbol.Play, () => window.Run(StartAsync), true),
+            Ui.Action("检查并执行", Symbol.Play, () => window.RunNonBlocking(StartAsync), true),
             Ui.Action("停止本机 / WSL 构建", Symbol.Stop, Cancel),
-            Ui.Action("回传构建日志", Symbol.Upload, () => window.Run(UploadLogAsync)),
-            Ui.Action("回传产物文件", Symbol.Attach, () => window.Run(UploadArtifactsAsync)));
+            Ui.Action("回传构建日志", Symbol.Upload, () => window.RunNonBlocking(UploadLogAsync)),
+            Ui.Action("回传产物文件", Symbol.Attach, () => window.RunNonBlocking(UploadArtifactsAsync)));
         primaryActions.Spacing = 10;
 
         var commandSection = Ui.Stack(
@@ -99,8 +99,10 @@ internal sealed class BuildPane {
             OnContent = "已开启 · AI 可直接调度 Windows 本机编译",
             OffContent = "已暂停"
         };
-        var aiStatusText = Ui.Caption(work.HybridStatus);
-        var aiToolsText = Ui.Caption(work.HybridTools.Length > 0 ? "已探测本机工具链：" + string.Join(" · ", work.HybridTools) : "连接服务器后自动探测 PowerShell / dotnet / wsl / node 等工具链");
+        var privLabel = work.IsElevated ? "管理员权限运行中" : "标准权限（兼容微信语音/第三方输入法 · 高危命令按需 UAC 提权）";
+        var scpLabel = work.EffectiveScp().IsConfigured ? $"SCP 大文件直传已就绪（≥ {work.Scp.ThresholdMB} MiB）" : "HTTP 流式传输（支持最大 2 GiB；可在网络设置中启用 SCP 直传）";
+        var aiStatusText = Ui.Caption($"{work.HybridStatus} · {privLabel}");
+        var aiToolsText = Ui.Caption(work.HybridTools.Length > 0 ? "已探测本机工具链：" + string.Join(" · ", work.HybridTools) + " · " + scpLabel : "连接服务器后自动探测 PowerShell / dotnet / wsl / node / scp 等工具链");
         var openBuildsFolder = Ui.Action("打开 AI 构建产物目录", Symbol.Folder, () => {
             var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "AGY-Builds");
             Directory.CreateDirectory(dir);

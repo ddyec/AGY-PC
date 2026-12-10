@@ -5,7 +5,7 @@ using System.Runtime.InteropServices;
 namespace AGY.PC.Core;
 
 public enum BuildTarget { Server, Windows, WslLinuxX64 }
-public sealed record BuildPlan(BuildTarget Target, string Directory, string Command, string? Distribution = null);
+public sealed record BuildPlan(BuildTarget Target, string Directory, string Command, string? Distribution = null, bool Elevated = false);
 public sealed record BuildResult(int ExitCode, string Log, DateTimeOffset Started, DateTimeOffset Finished);
 public static class HybridBuild {
     public static string Label(BuildTarget target) => target switch { BuildTarget.Windows=>"Windows 本机",BuildTarget.WslLinuxX64=>"WSL · Linux x64",_=>"服务器" };
@@ -38,6 +38,9 @@ public static class HybridBuild {
     }
     private static string Quote(string value)=>"'"+value.Replace("'","'\"'\"'")+"'";
     public static async Task<BuildResult> RunAsync(BuildPlan plan, Action<string> output, CancellationToken ct) {
+        if (plan.Target == BuildTarget.Windows && plan.Elevated && OperatingSystem.IsWindows() && !WindowsSecurity.IsElevated()) {
+            return await RunElevatedWindowsAsync(plan, output, ct).ConfigureAwait(false);
+        }
         var marker=plan.Target==BuildTarget.WslLinuxX64?"/tmp/agy-pc-build-"+Guid.NewGuid().ToString("N")+".pid":null;
         var info=Prepare(plan,marker);using var process=new Process{StartInfo=info};var started=DateTimeOffset.Now;
         ct.ThrowIfCancellationRequested();if(!process.Start())throw new IOException("无法启动构建进程。");
@@ -67,6 +70,35 @@ public static class HybridBuild {
         await Task.WhenAny(Task.WhenAll(stdoutTask,stderrTask),Task.Delay(TimeSpan.FromSeconds(2)));
         return new(process.ExitCode,log.ToString(),started,DateTimeOffset.Now);
     }
+    private static async Task<BuildResult> RunElevatedWindowsAsync(BuildPlan plan, Action<string> output, CancellationToken ct) {
+        if (!System.IO.Directory.Exists(plan.Directory)) throw new DirectoryNotFoundException("本地项目目录不存在，请先同步或选择本地副本。");
+        var started = DateTimeOffset.Now;
+        var outFile = Path.Combine(Path.GetTempPath(), "agy-uac-" + Guid.NewGuid().ToString("N") + ".out");
+        var scriptFile = Path.Combine(Path.GetTempPath(), "agy-uac-" + Guid.NewGuid().ToString("N") + ".ps1");
+        try {
+            var workFull = Path.GetFullPath(plan.Directory).Replace("'", "''");
+            var outEsc = outFile.Replace("'", "''");
+            var script = "$ErrorActionPreference='Stop'\n[Console]::OutputEncoding=[System.Text.Encoding]::UTF8\nSet-Location -LiteralPath '" + workFull + "'\n& {\n" + plan.Command + "\n} *>&1 | Out-File -FilePath '" + outEsc + "' -Encoding utf8\nif ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }\n";
+            await File.WriteAllTextAsync(scriptFile, script, new System.Text.UTF8Encoding(false), ct).ConfigureAwait(false);
+            var psi = new ProcessStartInfo {
+                FileName = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe"),
+                Arguments = $"-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{scriptFile}\"",
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            using var proc = Process.Start(psi) ?? throw new IOException("无法拉起提权 PowerShell 进程（可能取消了 UAC 确认）。");
+            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            var text = File.Exists(outFile) ? await File.ReadAllTextAsync(outFile, ct).ConfigureAwait(false) : "";
+            if (!string.IsNullOrEmpty(text)) {
+                foreach (var line in text.Split('\n')) output(line.TrimEnd('\r'));
+            }
+            return new(proc.ExitCode, text, started, DateTimeOffset.Now);
+        } finally {
+            try { if (File.Exists(scriptFile)) File.Delete(scriptFile); } catch { }
+            try { if (File.Exists(outFile)) File.Delete(outFile); } catch { }
+        }
+    }
     public static void ExtractSnapshot(string archive,string destination) {
         if(System.IO.Directory.Exists(destination)&&System.IO.Directory.EnumerateFileSystemEntries(destination).Any())throw new InvalidOperationException("请使用空目录同步，避免覆盖本机改动。");
         using var zip=ZipFile.OpenRead(archive);var root=Path.GetFullPath(destination)+Path.DirectorySeparatorChar;
@@ -77,7 +109,7 @@ public static class HybridBuild {
             foreach(var part in relative.Split('/',StringSplitOptions.RemoveEmptyEntries))if(FileRules.SafeName(part)!=part)throw new InvalidDataException("项目文件名无法在 Windows 中无损保存："+part);
             if(!seen.Add(relative.TrimEnd('/')))throw new InvalidDataException("项目快照存在大小写冲突或重复路径。");
             var full=Path.GetFullPath(Path.Combine(destination,relative));if(!full.StartsWith(root,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("项目快照越界。");
-            total+=entry.Length;if(total>FileRules.MaxFile||zip.Entries.Count>5000)throw new InvalidDataException("项目快照超出 25 MiB / 5000 项限制。");
+            total+=entry.Length;if(total>FileRules.MaxFile||zip.Entries.Count>FileRules.MaxSnapshotEntries)throw new InvalidDataException($"项目快照超出 2 GiB / {FileRules.MaxSnapshotEntries} 项限制。");
         }
         System.IO.Directory.CreateDirectory(destination);
         foreach(var entry in zip.Entries) {

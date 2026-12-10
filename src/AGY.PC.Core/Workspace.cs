@@ -2,10 +2,12 @@ namespace AGY.PC.Core;
 
 public sealed class Workspace(IStateStore store) : IDisposable {
     private AppState state = store.Load();
+    private readonly ExecutionEngine engine = new();
     private GatewayClient? client;
+    private GatewayClient? hybridClient;
     private CancellationTokenSource? watch;
     private CancellationTokenSource? hybridWatch;
-    private readonly string deviceId = Guid.NewGuid().ToString("D");
+    private string deviceId = "";
     private readonly HashSet<string> hybridSessions = [];
     private string[] detectedTools = [];
     private int generation;
@@ -20,9 +22,40 @@ public sealed class Workspace(IStateStore store) : IDisposable {
     private readonly Func<Credentials,GatewayClient>? factory;
     public Workspace(IStateStore store, Func<Credentials,GatewayClient> factory) : this(store) { this.factory = factory; }
     public event Action? Changed;
+    public Func<BuildJob, string[], Task<bool>>? LocalUacConfirmHandler { get; set; }
+    public ExecutionEngine Engine => engine;
+    public bool IsElevated => WindowsSecurity.IsElevated();
+    public bool ScpAvailable => ScpTransfer.IsAvailable();
     public Credentials? SavedConnection => state.Connection;
     public NetworkSettings Network => state.Network;
-    public void SetNetwork(NetworkSettings settings) { settings.Validate(); state.Network=settings; Save(); }
+    public ScpSettings Scp => state.Scp;
+    public void SetNetwork(NetworkSettings settings) { settings.Validate(); state.Network=settings; SaveBackground(); }
+    public void SetScp(ScpSettings settings) { state.Scp = settings; SaveBackground(); Publish(); }
+    public ScpSettings EffectiveScp() {
+        var cfg = state.Scp;
+        if (cfg.IsConfigured) return cfg;
+        if (cfg.Enabled && Status?.Scp is { Host.Length: > 0 } serverScp) {
+            return cfg with {
+                Host = string.IsNullOrWhiteSpace(cfg.Host) ? serverScp.Host : cfg.Host,
+                Port = cfg.Port > 0 ? cfg.Port : serverScp.Port,
+                Username = string.IsNullOrWhiteSpace(cfg.Username) ? serverScp.User : cfg.Username
+            };
+        }
+        return cfg;
+    }
+    private string EnsureDeviceId() {
+        if (!string.IsNullOrWhiteSpace(deviceId)) return deviceId;
+        lock (stateGate) {
+            if (Guid.TryParse(state.DeviceId, out var existing)) {
+                deviceId = existing.ToString("D");
+            } else {
+                deviceId = Guid.NewGuid().ToString("D");
+                state.DeviceId = deviceId;
+                SaveBackground();
+            }
+            return deviceId;
+        }
+    }
     public bool Connected => client is not null && Status is not null;
     public GatewayStatus? Status { get; private set; }
     public ModelFamily[] Families { get; private set; } = [];
@@ -54,14 +87,14 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         else EnsureHybridWorker(Selected?.Id);
         Publish();
     }
-    public void SetTheme(string theme) { if(theme is not ("Default" or "Light" or "Dark"))return;profile.Theme=theme;Save(); }
+    public void SetTheme(string theme) { if(theme is not ("Default" or "Light" or "Dark"))return;profile.Theme=theme;SaveBackground(); }
     public void SetPresentation(string value) {
         if (value == "思考与执行") value = "步骤摘要";
         if (value is not ("原版" or "步骤摘要" or "结论优先")) return;
         profile.Presentation = value;
-        Save();
+        SaveBackground();
     }
-    public void SetSendShortcut(string value) { profile.SendShortcut = ComposerShortcuts.Normalize(value); Save(); Publish(); }
+    public void SetSendShortcut(string value) { profile.SendShortcut = ComposerShortcuts.Normalize(value); SaveBackground(); Publish(); }
     public void SaveCustomSkill(string name, string description, string triggerText, string? filePath = null) {
         var cleanName = name.Trim();
         var cleanDesc = string.IsNullOrWhiteSpace(description) ? "用户自定义技能 / 指令" : description.Trim();
@@ -131,6 +164,10 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             store.Save(state);
         }
     }
+    private void SaveBackground() {
+        if (factory is not null) { Save(); return; }
+        engine.EnqueuePersistence(Save);
+    }
     public void UpdateDraftDebounced(string text, Reference[]? references = null) {
         lock (stateGate) {
             profile.Drafts[Selected?.Id ?? "new"] = new(text, references ?? Draft.References);
@@ -185,8 +222,13 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                 catch (GatewayException error) when (error.Status is 400 or 403 or 404) { Settings = Settings with { Workspace = status.Roots[0] }; Notice = "上次的项目暂不可用，已返回工作区。"; }
             }
             state.Connection = credentials; Save();
-            await ReloadAsync();
-            if (profile.Pending is { } pending) await SelectAsync(pending.SessionID);
+            await ReloadAsync().ConfigureAwait(false);
+            if (profile.Pending is { } pending) {
+                await SelectAsync(pending.SessionID).ConfigureAwait(false);
+            } else if (factory is null && Sessions.Length > 0) {
+                var latest = Sessions.OrderByDescending(s => s.Running).ThenByDescending(s => s.Modified).First();
+                try { await SelectAsync(latest.Id).ConfigureAwait(false); } catch { }
+            }
             ConnectionLabel = "已连接";
             EnsureHybridWorker(Selected?.Id);
             Publish();
@@ -218,7 +260,7 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             draftSaveCts = null;
             profile.Drafts[Selected?.Id ?? "new"] = new(text,references ?? Draft.References);
         }
-        Save();
+        SaveBackground();
     }
     public void AddReference(Reference reference) {
         if (Pending is not null) throw new InvalidOperationException("请先核对待确认发送。");
@@ -580,15 +622,31 @@ public sealed class Workspace(IStateStore store) : IDisposable {
     public async Task SubmitPendingAsync() {
         var pending = Pending ?? throw new InvalidOperationException("没有待确认发送。");
         Save();
-        await VerifyProfileAsync();
-        var snapshot = await Api.JsonAsync<Session>($"sessions/{GatewayClient.Id(pending.SessionID)}/messages",HttpMethod.Post,
-            new { text = pending.Text, requestID = pending.RequestID, attachments = pending.Attachments, references = pending.References.Select(r => r.Path).ToArray() });
+        await VerifyProfileAsync().ConfigureAwait(false);
+        Session snapshot;
+        try {
+            snapshot = await Api.JsonAsync<Session>($"sessions/{GatewayClient.Id(pending.SessionID)}/messages",HttpMethod.Post,
+                new { text = pending.Text, requestID = pending.RequestID, attachments = pending.Attachments, references = pending.References.Select(r => r.Path).ToArray() }).ConfigureAwait(false);
+        } catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException or IOException) {
+            // Read-only reconciliation: if the server already admitted the message before the connection dropped,
+            // reconcile Pending and resume watching immediately without ever resending.
+            try {
+                var check = await Api.JsonAsync<Session>($"sessions/{GatewayClient.Id(pending.SessionID)}").ConfigureAwait(false);
+                if (check.Messages?.Any(m => m.Id == pending.RequestID) == true) {
+                    snapshot = check;
+                } else {
+                    throw;
+                }
+            } catch {
+                throw ex;
+            }
+        }
         UpsertSession(snapshot);
         Reconcile(snapshot);
         EnsureHybridWorker(snapshot.Id);
         if (Selected?.Id == snapshot.Id) { Selected = snapshot; StartWatch(); }
         Publish();
-        if (factory is not null) await ReloadAsync();
+        if (factory is not null) await ReloadAsync().ConfigureAwait(false);
         else _ = ReloadAsync();
     }
     public void ClearPending() {
@@ -641,6 +699,29 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                 }
             } catch (Exception error) {
                 if (ct.IsCancellationRequested || epoch != generation) return;
+                // Fallback to a read-only GET snapshot whenever SSE drops or times out, so replies never get stuck!
+                try {
+                    var polled = await Api.JsonAsync<Session>($"sessions/{GatewayClient.Id(sid)}", ct: ct).ConfigureAwait(false);
+                    if (!ct.IsCancellationRequested && epoch == generation && Selected?.Id == sid) {
+                        if (polled.Revision >= Selected.Revision) {
+                            sessionCache[polled.Id] = polled;
+                            Selected = polled;
+                            Reconcile(polled);
+                            ConnectionLabel = polled.Approvals?.Length > 0 ? "等待审批" : polled.Running ? "AGY 正在工作" : "已就绪";
+                            Notice = null;
+                            Publish();
+                        }
+                        if (!polled.Running) {
+                            failures = 0;
+                            if ((polled.Approvals?.Length ?? 0) == 0 && string.IsNullOrEmpty(polled.Error) && Pending is null && profile.Queues.TryGetValue(sid, out var queued) && queued.Count > 0) {
+                                await DrainQueueAsync().ConfigureAwait(false);
+                                return;
+                            }
+                            await ReloadAsync().ConfigureAwait(false);
+                            return;
+                        }
+                    }
+                } catch { }
                 failures++; ConnectionLabel = "连接中断，正在重连";
                 if (failures >= 3) Notice = error is GatewayException ? error.Message : "网络中断，正在重新读取会话；不会自动重发任务。";
                 Publish();
@@ -653,10 +734,13 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         watch?.Cancel();
         await VerifyProfileAsync(); await Api.JsonAsync<Session>($"sessions/{GatewayClient.Id(s.Id)}/stop",HttpMethod.Post,new { }); await SelectAsync(s.Id);
     }
-    public async Task AnswerAsync(Approval approval, bool allow) {
+    public async Task AnswerAsync(Approval approval, bool allow, object? answerData = null) {
         if (Selected?.Id != approval.SessionID) throw new InvalidOperationException("审批不属于当前会话。");
-        await VerifyProfileAsync();
-        var snapshot = await Api.JsonAsync<Session>($"sessions/{GatewayClient.Id(approval.SessionID)}/approvals/{GatewayClient.Id(approval.Id)}",HttpMethod.Post,new { decision = allow ? "allow" : "deny" });
+        await VerifyProfileAsync().ConfigureAwait(false);
+        object body = answerData is null
+            ? new { decision = allow ? "allow" : "deny" }
+            : new { decision = allow ? "allow" : "deny", answer = answerData };
+        var snapshot = await Api.JsonAsync<Session>($"sessions/{GatewayClient.Id(approval.SessionID)}/approvals/{GatewayClient.Id(approval.Id)}", HttpMethod.Post, body).ConfigureAwait(false);
         sessionCache[snapshot.Id] = snapshot;
         if (Selected?.Id == snapshot.Id && snapshot.Revision >= Selected.Revision) Selected = snapshot;
         Publish();
@@ -689,10 +773,15 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             }
         } catch { }
     }
-    public async Task DownloadAsync(string remote, string destination) {
-        await VerifyProfileAsync();
-        var sid = Selected?.Id ?? Sessions.FirstOrDefault()?.Id ?? await EnsureSessionAsync();
-        await Api.DownloadAsync(sid, remote, destination);
+    public async Task DownloadAsync(string remote, string destination, long? knownSize = null) {
+        await VerifyProfileAsync().ConfigureAwait(false);
+        var sid = Selected?.Id ?? Sessions.FirstOrDefault()?.Id ?? await EnsureSessionAsync().ConfigureAwait(false);
+        var scpCfg = EffectiveScp();
+        if (scpCfg.IsConfigured && ScpTransfer.IsAvailable() && knownSize is long sz && sz >= scpCfg.ThresholdBytes && remote.StartsWith('/')) {
+            await engine.RunTransferAsync(ct => ScpTransfer.CopyFromServerAsync(scpCfg, remote, destination, ct)).ConfigureAwait(false);
+            return;
+        }
+        await engine.RunTransferAsync(ct => Api.DownloadAsync(sid, remote, destination, ct)).ConfigureAwait(false);
     }
     public Task<string?> GetCachedImageFileAsync(string remotePath) {
         if (string.IsNullOrWhiteSpace(remotePath) || !Connected) return Task.FromResult<string?>(null);
@@ -726,11 +815,22 @@ public sealed class Workspace(IStateStore store) : IDisposable {
     public async Task SynchronizeProjectAsync(string destination) {
         if(Selected?.Running==true)throw new InvalidOperationException("请等待当前服务器任务结束后同步项目。");
         if(Status?.Capabilities.ProjectSnapshots!=true)throw new InvalidOperationException("服务器尚未启用项目同步，请更新配套网关。");
-        await VerifyProfileAsync();var sid=await EnsureSessionAsync();
+        await VerifyProfileAsync().ConfigureAwait(false);var sid=await EnsureSessionAsync().ConfigureAwait(false);
         var remotePath=Selected?.Cwd is { Length: > 0 } cwd ? cwd : "";
+        var scpCfg = EffectiveScp();
+        long scpThreshold = scpCfg.IsConfigured && ScpTransfer.IsAvailable() ? scpCfg.ThresholdBytes : 0;
         var temporary=Path.Combine(Path.GetTempPath(),"agy-project-"+Guid.NewGuid()+".zip");
-        try{await Api.DownloadAsync(sid,remotePath,temporary,snapshot:true).ConfigureAwait(false);await Task.Run(()=>HybridBuild.ExtractSnapshot(temporary,destination)).ConfigureAwait(false);}
-        finally{if(File.Exists(temporary))File.Delete(temporary);}
+        await engine.RunTransferAsync(async ct => {
+            try{
+                await Api.DownloadAsync(sid, remotePath, temporary, ct, snapshot: true, scpThreshold: scpThreshold, targetPlatform: OperatingSystem.IsWindows() ? "windows" : null).ConfigureAwait(false);
+                HybridBuild.ExtractSnapshot(temporary, destination);
+                if (scpThreshold > 0) {
+                    await ScpTransfer.SyncManifestFilesAsync(scpCfg, destination, line => HybridLogLine?.Invoke(line), ct).ConfigureAwait(false);
+                }
+            } finally {
+                if(File.Exists(temporary)) File.Delete(temporary);
+            }
+        }).ConfigureAwait(false);
     }
     public Task<LimitReply> LimitsAsync(bool forceRefresh = true) => Api.JsonAsync<LimitReply>("limits",query:forceRefresh ? new() { ["refresh"] = "1" } : null);
     public async Task RefreshModelsAsync() {
@@ -753,6 +853,8 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         hybridWatch?.Cancel();
         hybridWatch?.Dispose();
         hybridWatch = null;
+        hybridClient?.Dispose();
+        hybridClient = null;
         hybridSessions.Clear();
         HybridExecuting = false;
         HybridStatus = profile.AiBuildsEnabled ? "未连接服务器" : "AI 自动本机构建已关闭";
@@ -770,10 +872,13 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         if (hybridWatch is not null && !hybridWatch.IsCancellationRequested) return;
         hybridWatch = new CancellationTokenSource();
         var ct = hybridWatch.Token;
-        var api = client;
+        // Dedicated GatewayClient for hybrid device polling & execution so it never contends with UI REST/SSE traffic.
+        hybridClient?.Dispose();
+        hybridClient = state.Connection is { } conn ? new GatewayClient(conn, network: state.Network) : client;
+        var api = hybridClient;
         var expectedProfile = Status.AccountProfile;
-        _ = Task.Run(() => CleanupStaleLocalStorage(excludeWorkDir: null));
-        _ = Task.Run(() => RunHybridLoopAsync(api, expectedProfile, ct), ct);
+        _ = engine.RunOffUiAsync(() => { CleanupStaleLocalStorage(excludeWorkDir: null); return Task.CompletedTask; });
+        _ = engine.RunOffUiAsync(() => RunHybridLoopAsync(api, expectedProfile, ct), ct);
     }
 
     private static void CleanupStaleLocalStorage(string? excludeWorkDir) {
@@ -814,6 +919,56 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             }
         } catch { }
     }
+    private static string OutboxDirectory =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AGY-PC", "ResultOutbox");
+
+    private sealed record PendingJobResult(string JobId, string Lease, string ExpectedProfile, string PayloadJson, long CreatedUnix);
+
+    private static void SaveResultToOutbox(string jobId, string lease, string expectedProfile, object resultPayload) {
+        try {
+            Directory.CreateDirectory(OutboxDirectory);
+            var item = new PendingJobResult(
+                jobId, lease, expectedProfile,
+                System.Text.Json.JsonSerializer.Serialize(new { lease, complete = true, result = resultPayload }, Wire.Json),
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+            var path = Path.Combine(OutboxDirectory, $"{jobId}.json");
+            File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(item, Wire.Json));
+        } catch { }
+    }
+
+    private static void DeleteResultFromOutbox(string jobId) {
+        try {
+            var path = Path.Combine(OutboxDirectory, $"{jobId}.json");
+            if (File.Exists(path)) File.Delete(path);
+        } catch { }
+    }
+
+    private async Task FlushResultOutboxAsync(GatewayClient api, string expectedProfile, CancellationToken ct) {
+        try {
+            if (!Directory.Exists(OutboxDirectory)) return;
+            var cutoff = DateTimeOffset.UtcNow.AddHours(-2).ToUnixTimeSeconds();
+            foreach (var file in Directory.GetFiles(OutboxDirectory, "*.json")) {
+                ct.ThrowIfCancellationRequested();
+                try {
+                    var raw = await File.ReadAllTextAsync(file, ct).ConfigureAwait(false);
+                    var item = System.Text.Json.JsonSerializer.Deserialize<PendingJobResult>(raw, Wire.Json);
+                    if (item is null || item.CreatedUnix < cutoff || item.ExpectedProfile != expectedProfile) {
+                        File.Delete(file);
+                        continue;
+                    }
+                    var body = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(item.PayloadJson, Wire.Json);
+                    await api.JsonAsync<DeviceAck>($"builds/{GatewayClient.Id(item.JobId)}", HttpMethod.Post, body, ct: ct).ConfigureAwait(false);
+                    File.Delete(file);
+                    HybridLogLine?.Invoke($"[断线恢复] 已补传任务 {item.JobId[..8]} 的执行结果。");
+                } catch (GatewayException gex) when (gex.Status is 404 or 409) {
+                    try { File.Delete(file); } catch { }
+                } catch {
+                    // Network still recovering; retry on next poll cycle.
+                }
+            }
+        } catch { }
+    }
+
     private async Task RunHybridLoopAsync(GatewayClient api, string expectedProfile, CancellationToken ct) {
         try {
             if (detectedTools.Length == 0) {
@@ -821,16 +976,23 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                 Publish();
                 detectedTools = HybridBuild.DetectTools();
             }
+            var id = EnsureDeviceId();
             var arch = System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x86_64";
+            var elevated = IsElevated;
+            var scpAvail = ScpAvailable;
+            int backoffMs = 1500;
             while (!ct.IsCancellationRequested) {
                 try {
-                    var pollBody = new { deviceID = deviceId, platform = "windows", architecture = arch, tools = detectedTools };
-                    var dispatch = await api.JsonAsync<BuildDispatch>($"devices/{deviceId}/poll", HttpMethod.Post, pollBody, ct: ct);
+                    await FlushResultOutboxAsync(api, expectedProfile, ct).ConfigureAwait(false);
+                    var pollBody = new { deviceID = id, platform = "windows", architecture = arch, tools = detectedTools, elevated, scpAvailable = scpAvail };
+                    var dispatch = await api.JsonAsync<BuildDispatch>($"devices/{id}/poll", HttpMethod.Post, pollBody, ct: ct).ConfigureAwait(false);
                     if (dispatch.AccountProfile != expectedProfile) { StopHybridWorker(); Publish(); return; }
+                    backoffMs = 1500;
                     if (dispatch.Job is { } job && !string.IsNullOrEmpty(dispatch.Lease)) {
-                        await ExecuteHybridJobAsync(api, job, dispatch.Lease, expectedProfile, ct);
+                        await ExecuteHybridJobAsync(api, job, dispatch.Lease, expectedProfile, ct).ConfigureAwait(false);
                     } else {
-                        var readyStatus = $"AI 自动构建已就绪 · Windows ({arch})";
+                        var badge = elevated ? "管理员权限" : "标准权限";
+                        var readyStatus = $"AI 自动构建已就绪 · Windows ({arch}) · {badge}";
                         if (HybridStatus != readyStatus) {
                             HybridStatus = readyStatus;
                             Publish();
@@ -844,88 +1006,136 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                         HybridStatus = errStatus;
                         Publish();
                     }
+                    backoffMs = Math.Min(8000, backoffMs + 1000);
                 }
-                await Task.Delay(1500, ct);
+                await Task.Delay(backoffMs, ct).ConfigureAwait(false);
             }
         } catch (OperationCanceledException) { }
     }
+
     private async Task ExecuteHybridJobAsync(GatewayClient api, BuildJob job, string lease, string expectedProfile, CancellationToken ct) {
         HybridExecuting = true;
-        HybridStatus = "AI 正在同步项目到 Windows 本机副本…";
+        HybridStatus = job.SyncWorkspace ? "AI 正在同步项目到 Windows 本机副本…" : "AI 正在准备 Windows 本机执行环境…";
         Publish();
         using var pulseCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var leaseLost = false;
+        var serverCancelled = false;
         var pulseTask = Task.Run(async () => {
-            int consecutiveErrors = 0;
             while (!pulseCts.Token.IsCancellationRequested) {
                 try {
-                    var ack = await api.JsonAsync<DeviceAck>($"builds/{GatewayClient.Id(job.Id)}", HttpMethod.Post, new { lease }, ct: pulseCts.Token);
-                    if (ack.AccountProfile != expectedProfile) { leaseLost = true; pulseCts.Cancel(); return; }
-                    consecutiveErrors = 0;
+                    var ack = await api.JsonAsync<DeviceAck>($"builds/{GatewayClient.Id(job.Id)}", HttpMethod.Post, new { lease }, ct: pulseCts.Token).ConfigureAwait(false);
+                    if (ack.AccountProfile != expectedProfile) { serverCancelled = true; pulseCts.Cancel(); return; }
                 } catch (GatewayException gex) when (gex.Status == 409) {
-                    leaseLost = true;
+                    // Only abort execution if the server explicitly cancelled/expired the job.
+                    serverCancelled = true;
                     pulseCts.Cancel();
                     return;
                 } catch {
-                    if (++consecutiveErrors >= 4) {
-                        leaseLost = true;
-                        pulseCts.Cancel();
-                        return;
-                    }
+                    // Transient network blip: do NOT kill the running command; keep executing and deliver result when back online.
                 }
-                try { await Task.Delay(2000, pulseCts.Token); } catch (OperationCanceledException) { return; }
+                try { await Task.Delay(3000, pulseCts.Token).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
             }
         }, pulseCts.Token);
 
-        var workDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AGY-PC", "Workspaces", "AI-" + job.Id);
+        var workDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AGY-PC", "Workspaces", "AI-" + job.Id + "-" + Guid.NewGuid().ToString("N")[..6]);
         try {
-            var tempZip = Path.Combine(Path.GetTempPath(), $"agy-ai-snap-{job.Id}.zip");
-            try {
-                await api.DownloadAsync(job.SessionID, job.Subdirectory, tempZip, pulseCts.Token, snapshot: true, buildId: job.Id, lease: lease);
-                if (Directory.Exists(workDir)) Directory.Delete(workDir, true);
-                HybridBuild.ExtractSnapshot(tempZip, workDir);
-            } finally {
-                if (File.Exists(tempZip)) File.Delete(tempZip);
+            // Defense-in-depth: if a dangerous Windows command arrives without server UAC approval, require local UAC confirmation.
+            var clientRisks = WindowsSecurity.ClassifyDangerousCommand(job.Command);
+            if (clientRisks.Length > 0 && !job.UacApproved) {
+                if (LocalUacConfirmHandler is null || !await LocalUacConfirmHandler(job, clientRisks).ConfigureAwait(false)) {
+                    throw new InvalidOperationException("本地 UAC 安全护栏已拦截未审批的 Windows 危险操作：" + string.Join("、", clientRisks));
+                }
             }
-            HybridStatus = "AI 正在 Windows 本机执行构建…";
-            HybridLogLine?.Invoke($"[AI 自动触发构建] 目录：{workDir}\n命令：{job.Command}\n");
+
+            Directory.CreateDirectory(workDir);
+            if (job.SyncWorkspace) {
+                var scpCfg = EffectiveScp();
+                long scpThreshold = scpCfg.IsConfigured && ScpTransfer.IsAvailable() ? scpCfg.ThresholdBytes : 0;
+                var tempZip = Path.Combine(Path.GetTempPath(), $"agy-ai-snap-{job.Id}.zip");
+                try {
+                    await api.DownloadAsync(job.SessionID, job.Subdirectory, tempZip, pulseCts.Token, snapshot: true, buildId: job.Id, lease: lease, scpThreshold: scpThreshold, targetPlatform: "windows").ConfigureAwait(false);
+                    HybridBuild.ExtractSnapshot(tempZip, workDir);
+                    if (scpThreshold > 0) {
+                        await ScpTransfer.SyncManifestFilesAsync(scpCfg, workDir, line => HybridLogLine?.Invoke(line), pulseCts.Token).ConfigureAwait(false);
+                    }
+                } finally {
+                    if (File.Exists(tempZip)) File.Delete(tempZip);
+                }
+            }
+
+            HybridStatus = "AI 正在 Windows 本机执行命令…";
+            HybridLogLine?.Invoke($"[AI 自动触发执行] 目录：{workDir}\n命令：{job.Command}\n");
             Publish();
 
-            var buildResult = await HybridBuild.RunAsync(new BuildPlan(BuildTarget.Windows, workDir, job.Command), line => {
+            var buildResult = await HybridBuild.RunAsync(new BuildPlan(BuildTarget.Windows, workDir, job.Command, Elevated: job.UacApproved), line => {
                 HybridLogLine?.Invoke(line);
-            }, pulseCts.Token);
+            }, pulseCts.Token).ConfigureAwait(false);
 
             HybridLastLog = buildResult.Log;
-            HybridStatus = "正在整理本机产物并回传构建结果…";
+            HybridStatus = "正在整理产物并回传执行结果…";
             Publish();
 
             var downloadsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "AGY-Builds");
-            Directory.CreateDirectory(downloadsDir);
             var attachments = new List<string>();
             var savedLocal = new List<string>();
+            var deviceOnlyArtifacts = new List<object>();
             var artifactErrors = new List<string>();
+            var destPolicy = (job.ArtifactDestination ?? "auto").ToLowerInvariant();
 
             foreach (var rel in job.Artifacts ?? []) {
                 try {
                     var fullPath = HybridBuild.ConfinedPath(rel, workDir);
+                    string? producedFile = null;
+                    var isTempZip = false;
                     if (Directory.Exists(fullPath)) {
                         var zipName = Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar)) + ".zip";
-                        var destZip = Path.Combine(downloadsDir, zipName);
-                        if (File.Exists(destZip)) File.Delete(destZip);
-                        System.IO.Compression.ZipFile.CreateFromDirectory(fullPath, destZip);
-                        savedLocal.Add(destZip);
-                        var att = await api.UploadAsync(job.SessionID, destZip, pulseCts.Token);
-                        attachments.Add(att.Id);
+                        producedFile = Path.Combine(Path.GetTempPath(), $"agy-art-{Guid.NewGuid():N}-{zipName}");
+                        System.IO.Compression.ZipFile.CreateFromDirectory(fullPath, producedFile);
+                        isTempZip = true;
                     } else if (File.Exists(fullPath)) {
                         var ext = Path.GetExtension(fullPath).ToLowerInvariant();
                         if (ext is ".log" or ".txt") continue;
-                        var destFile = Path.Combine(downloadsDir, Path.GetFileName(fullPath));
-                        File.Copy(fullPath, destFile, true);
-                        savedLocal.Add(destFile);
-                        var att = await api.UploadAsync(job.SessionID, destFile, pulseCts.Token);
-                        attachments.Add(att.Id);
+                        producedFile = fullPath;
                     } else {
                         artifactErrors.Add($"{rel}: 未找到产物文件");
+                        continue;
+                    }
+
+                    try {
+                        var fileName = isTempZip
+                            ? Path.GetFileName(fullPath.TrimEnd(Path.DirectorySeparatorChar)) + ".zip"
+                            : Path.GetFileName(producedFile);
+                        var isWinOnly = FileRules.IsWindowsOnlyDeliverable(fileName);
+                        var keepOnDevice = destPolicy switch {
+                            "device" => true,
+                            "both" => true,
+                            "server" => false,
+                            _ => isWinOnly // "auto": keep Windows deliverables only on Windows!
+                        };
+                        var uploadToServer = destPolicy switch {
+                            "server" => true,
+                            "both" => true,
+                            "device" => false,
+                            _ => !isWinOnly // "auto": upload cross-platform deliverables to server only!
+                        };
+
+                        if (keepOnDevice) {
+                            Directory.CreateDirectory(downloadsDir);
+                            var destFile = Path.Combine(downloadsDir, fileName);
+                            File.Copy(producedFile, destFile, true);
+                            savedLocal.Add(destFile);
+                            if (!uploadToServer) {
+                                var fi = new FileInfo(destFile);
+                                deviceOnlyArtifacts.Add(new { name = fileName, localPath = destFile, size = fi.Length, storedOn = "windows-only" });
+                            }
+                        }
+                        if (uploadToServer) {
+                            var att = await api.UploadAsync(job.SessionID, producedFile, ct).ConfigureAwait(false);
+                            attachments.Add(att.Id);
+                        }
+                    } finally {
+                        if (isTempZip && File.Exists(producedFile)) {
+                            try { File.Delete(producedFile); } catch { }
+                        }
                     }
                 } catch (Exception ex) {
                     artifactErrors.Add($"{rel}: {ex.Message}");
@@ -939,32 +1149,54 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                 log = tailLog,
                 attachments = attachments.ToArray(),
                 artifactPaths = savedLocal.ToArray(),
+                deviceOnlyArtifacts = deviceOnlyArtifacts.ToArray(),
                 artifactErrors = artifactErrors.ToArray()
             };
             pulseCts.Cancel();
-            try { await pulseTask; } catch { }
-            await api.JsonAsync<DeviceAck>($"builds/{GatewayClient.Id(job.Id)}", HttpMethod.Post, new { lease, complete = true, result = resultPayload }, ct: ct);
-            HybridStatus = savedLocal.Count > 0
-                ? $"AI 本机构建完成（退出码 {buildResult.ExitCode}）· 产物已存至 Downloads\\AGY-Builds"
-                : $"AI 本机构建完成（退出码 {buildResult.ExitCode}）";
+            try { await pulseTask.ConfigureAwait(false); } catch { }
+
+            // Persist result locally first so even if network dropped during execution, we never lose it!
+            SaveResultToOutbox(job.Id, lease, expectedProfile, resultPayload);
+            var delivered = false;
+            for (int attempt = 0; attempt < 5 && !ct.IsCancellationRequested; attempt++) {
+                try {
+                    await api.JsonAsync<DeviceAck>($"builds/{GatewayClient.Id(job.Id)}", HttpMethod.Post, new { lease, complete = true, result = resultPayload }, ct: ct).ConfigureAwait(false);
+                    DeleteResultFromOutbox(job.Id);
+                    delivered = true;
+                    break;
+                } catch (GatewayException gex) when (gex.Status is 404 or 409) {
+                    DeleteResultFromOutbox(job.Id);
+                    break;
+                } catch {
+                    await Task.Delay(TimeSpan.FromSeconds(2 * (attempt + 1)), ct).ConfigureAwait(false);
+                }
+            }
+            HybridStatus = delivered
+                ? (savedLocal.Count > 0
+                    ? $"AI 本机执行完成（退出码 {buildResult.ExitCode}）· 产物已存至 Downloads\\AGY-Builds"
+                    : $"AI 本机执行完成（退出码 {buildResult.ExitCode}）")
+                : $"AI 本机执行完成（退出码 {buildResult.ExitCode}）· 网络恢复后将自动补传结果";
             Publish();
         } catch (Exception ex) {
-            if (!leaseLost && !ct.IsCancellationRequested) {
+            if (!serverCancelled && !ct.IsCancellationRequested) {
+                var errPayload = new { error = ex.Message, exitCode = -1, attachments = Array.Empty<string>() };
+                SaveResultToOutbox(job.Id, lease, expectedProfile, errPayload);
                 try {
                     await api.JsonAsync<DeviceAck>($"builds/{GatewayClient.Id(job.Id)}", HttpMethod.Post,
-                        new { lease, complete = true, result = new { error = ex.Message, exitCode = -1, attachments = Array.Empty<string>() } }, ct: ct);
+                        new { lease, complete = true, result = errPayload }, ct: ct).ConfigureAwait(false);
+                    DeleteResultFromOutbox(job.Id);
                 } catch { }
             }
-            HybridStatus = "AI 本机构建中断：" + ex.Message;
+            HybridStatus = "AI 本机执行中断：" + ex.Message;
             Publish();
         } finally {
             pulseCts.Cancel();
-            try { await pulseTask; } catch { }
+            try { await pulseTask.ConfigureAwait(false); } catch { }
             try { if (Directory.Exists(workDir)) Directory.Delete(workDir, true); } catch { }
             HybridExecuting = false;
             Publish();
         }
     }
-    public void Disconnect() { FlushPendingDraftSave(); StopHybridWorker(); watch?.Cancel(); client?.Dispose(); client = null; Status = null; Selected = null; sessionCache.Clear(); ++generation; state.Connection = null; Save(); scope = ""; profile = new(); Publish(); }
-    public void Dispose() { try { FlushPendingDraftSave(); } catch { } StopHybridWorker(); watch?.Cancel(); watch?.Dispose(); client?.Dispose(); }
+    public void Disconnect() { FlushPendingDraftSave(); StopHybridWorker(); watch?.Cancel(); client?.Dispose(); client = null; Status = null; Selected = null; sessionCache.Clear(); ++generation; state.Connection = null; SaveBackground(); scope = ""; profile = new(); Publish(); }
+    public void Dispose() { try { FlushPendingDraftSave(); } catch { } StopHybridWorker(); watch?.Cancel(); watch?.Dispose(); client?.Dispose(); engine.Dispose(); }
 }

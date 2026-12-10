@@ -47,7 +47,7 @@ class HybridTests(unittest.TestCase):
         self.assertEqual(len(self.b.inspect(self.sid)['devices']), 1)
         other = self.g.create({})['id']
         self.assertFalse(self.b.inspect(other)['devices'])
-        self.b.devices[(self.sid, self.device)]['seen'] -= 20
+        self.b.devices[(self.sid, self.device)]['seen'] -= (self.b.DEVICE_TTL + 5)
         with self.assertRaises(HybridError):
             self.b.tool(self.token, 'build', {'command': 'swift build'})
 
@@ -174,6 +174,102 @@ print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":resul
                 time.sleep(.02)
             self.g.review.close()
             self.g.review = None
+
+    def test_windows_uac_requires_reason_and_raises_question_approval(self):
+        from approvals import ApprovalBridge
+        from hybrid import classify_windows_danger
+        self.assertTrue(classify_windows_danger('reg add HKLM\\Software\\Test /v A /d 1'))
+        self.assertFalse(classify_windows_danger('dotnet build -c Release'))
+
+        win_dev = str(uuid.uuid4())
+        self.b.register(self.sid, {'deviceID': win_dev, 'platform': 'windows', 'architecture': 'x86_64', 'tools': ['powershell', 'dotnet', 'scp'], 'elevated': True, 'scpAvailable': True})
+        self.g.review = ApprovalBridge(Path(self.tmp.name) / 'uac.sock', self.g.approvals_changed)
+        review_token = self.g.review.begin(self.sid)
+        uac_token, _ = self.b.begin(self.sid, review_token)
+        try:
+            # Missing reason must be rejected with instruction to provide reason
+            with self.assertRaises(HybridError) as err:
+                self.b.tool(uac_token, 'build', {'command': 'Stop-Service Spooler', 'platform': 'windows'})
+            self.assertIn('reason', str(err.exception))
+
+            # With reason, raises a uac_question approval containing the model's reason
+            result = {}
+            def run_uac():
+                try:
+                    result['value'] = self.b.tool(uac_token, 'build', {
+                        'command': 'Stop-Service Spooler',
+                        'platform': 'windows',
+                        'reason': '清理卡住的打印队列服务以恢复打印功能',
+                        'syncWorkspace': False,
+                        'artifactDestination': 'device'
+                    })
+                except Exception as exc:
+                    result['error'] = exc
+            t = threading.Thread(target=run_uac)
+            t.start()
+            deadline = time.monotonic() + 3
+            approvals = []
+            while time.monotonic() < deadline:
+                approvals = self.g.get(self.sid).get('approvals', [])
+                if approvals:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(approvals), 1)
+            self.assertEqual(approvals[0]['kind'], 'uac_question')
+            self.assertIn('打印队列', approvals[0]['reason'])
+            self.g.answer_approval(self.sid, approvals[0]['id'], 'allow', answer_data='ok')
+
+            dispatch = None
+            while time.monotonic() < deadline:
+                dispatch = self.b.poll(win_dev)
+                if dispatch['job']:
+                    break
+                time.sleep(0.02)
+            self.assertIsNotNone(dispatch['job'])
+            self.assertFalse(dispatch['job']['syncWorkspace'])
+            self.assertEqual(dispatch['job']['artifactDestination'], 'device')
+            self.assertTrue(dispatch['job']['uacApproved'])
+            self.b.update(dispatch['job']['id'], {'lease': dispatch['lease'], 'complete': True, 'result': {'exitCode': 0, 'log': 'stopped', 'attachments': []}})
+            t.join(timeout=3)
+            self.assertEqual(result['value']['state'], 'completed')
+        finally:
+            self.b.finish(uac_token)
+            self.g.review.close()
+            self.g.review = None
+
+    def test_late_result_recovery_after_disconnect_and_scp_manifest_snapshot(self):
+        import zipfile
+        # 1. Late result recovery after lease timeout
+        t, result = self.start_build({'command': 'printf recovered-output'})
+        dispatch = self.b.poll(self.device)
+        jid = dispatch['job']['id']
+        lease = dispatch['lease']
+        with self.b.lock:
+            self.b.jobs[jid]['_lease'] = time.monotonic() - 1
+        t.join(timeout=3)
+        self.assertEqual(result['value']['state'], 'failed')
+        # Client reconnects and posts the completed result from its local outbox
+        ack = self.b.update(jid, {'lease': lease, 'complete': True, 'result': {'exitCode': 0, 'log': 'recovered-output', 'attachments': []}})
+        self.assertTrue(ack['recovered'])
+        recent = self.b.inspect(self.sid)['recentJobs']
+        self.assertTrue(any(j['id'] == jid and j['state'] == 'completed_after_disconnect' for j in recent))
+
+        # 2. SCP manifest offloading + Windows platform-aware skipping
+        (self.root / 'small.txt').write_text('hello')
+        (self.root / 'big.bin').write_bytes(b'x' * 4096)
+        (self.root / 'app.dmg').write_bytes(b'dmg-data')
+        stream, _, _ = self.g.project_snapshot(self.sid, scp_threshold=2048, target_platform='windows')
+        with stream, zipfile.ZipFile(stream, 'r') as zf:
+            names = set(zf.namelist())
+            self.assertIn('small.txt', names)
+            self.assertNotIn('big.bin', names)
+            self.assertNotIn('app.dmg', names)
+            self.assertIn('.agy-scp-manifest.json', names)
+            manifest = json.loads(zf.read('.agy-scp-manifest.json').decode('utf-8'))
+            self.assertEqual(len(manifest['files']), 1)
+            self.assertEqual(manifest['files'][0]['relative'], 'big.bin')
+            skipped = json.loads(zf.read('.agy-skipped-files.json').decode('utf-8'))
+            self.assertTrue(any(f['relative'] == 'app.dmg' for f in skipped['files']))
 
 
 if __name__ == '__main__':
