@@ -63,6 +63,16 @@ public sealed class GatewayClient : IDisposable {
         var payload = await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
         return JsonSerializer.Deserialize<T>(payload,Wire.Json) ?? throw new InvalidDataException("服务器响应为空。");
     }
+    public async Task<Session?> GetSessionIfModifiedAsync(string sid, int sinceRevision, CancellationToken ct = default) {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(25));
+        var query = sinceRevision >= 0 ? new Dictionary<string, string> { ["since_revision"] = sinceRevision.ToString() } : null;
+        using var request = Request($"sessions/{Id(sid)}", HttpMethod.Get, query);
+        using var response = await http.SendAsync(request, deadline.Token).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotModified) return null;
+        await Validate(response, deadline.Token).ConfigureAwait(false);
+        var payload = await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<Session>(payload, Wire.Json) ?? throw new InvalidDataException("服务器响应为空。");
+    }
     public async Task<Attachment> UploadAsync(string sid, string local, CancellationToken ct = default) {
         var info = new FileInfo(local);
         if (!info.Exists || (info.Attributes & FileAttributes.Directory) != 0) throw new InvalidOperationException("请选择存在的普通文件。");

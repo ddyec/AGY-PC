@@ -19,8 +19,11 @@ internal sealed class InspectorPane {
     private static readonly Regex FileLinkRegex = new(@"\[([^\]]{1,200})\]\((file://[^\)\s]+)\)", RegexOptions.Compiled);
     private static readonly Regex LineAnchorRegex = new(@"#L(\d+)(?:-L?(\d+))?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex AlertLineRegex = new(@"^>\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(.*)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex TaskLineRegex = new(@"^\s*[-*+]\s+\[(x|X| )\]\s+(.+)$", RegexOptions.Compiled);
+    private static readonly Regex CodeTokenRegex = new(
+        @"(?<comment>//[^\n]*|/\*[\s\S]*?\*/|<!--[\s\S]*?-->|#[^\n]*)|(?<jkey>""(?:\\.|[^""\\\n])*""(?=\s*:))|(?<str>""(?:\\.|[^""\\\n])*""|'(?:\\.|[^'\\\n])*')|(?<kw>\b(?:using|namespace|class|struct|record|interface|enum|public|private|internal|protected|static|readonly|sealed|abstract|override|virtual|async|await|return|var|if|else|for|foreach|while|do|switch|case|break|continue|try|catch|finally|throw|new|null|true|false|void|in|is|not|and|or|def|import|from|as|with|yield|lambda|pass|None|True|False|self|function|const|let|export|default|typeof|extends|implements|param|begin|process|end|func|fn|pub|mut|impl|match|SELECT|FROM|WHERE|INSERT|UPDATE|DELETE|CREATE|TABLE)\b)|(?<type>\b(?:string|int|long|double|float|decimal|bool|byte|char|object|dynamic|Task|ValueTask|List|Dictionary|HashSet|Action|Func|CancellationToken|TimeSpan|DateTime|DateTimeOffset|Guid|Path|File|Directory|JsonElement|UIElement|Grid|StackPanel|Border|Button|TextBlock|TextBox|ScrollViewer|RichTextBlock)\b)|(?<num>\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b)",
+        RegexOptions.Compiled, TimeSpan.FromMilliseconds(250));
 
+    private static readonly Regex TaskLineRegex = new(@"^\s*[-*+]\s+\[(x|X| )\]\s+(.+)$", RegexOptions.Compiled);
     private readonly MainWindow window;
     private readonly Workspace work;
     private readonly Dictionary<string, Button> tabButtons = new(StringComparer.Ordinal);
@@ -429,7 +432,7 @@ internal sealed class InspectorPane {
     }
 
     // Chunked contiguous-block diff: full-width green/red tinted row backgrounds (exact IDE diff look) with ~5-15 XAML nodes instead of hundreds!
-    private static UIElement RenderFastDiffSurface(DiffLine[] lines) {
+    private UIElement RenderFastDiffSurface(DiffLine[] lines) {
         var greenBg = new SolidColorBrush(Windows.UI.Color.FromArgb(34, 16, 185, 129));
         var redBg = new SolidColorBrush(Windows.UI.Color.FromArgb(38, 239, 68, 68));
         var greenFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 34, 197, 94));
@@ -477,8 +480,11 @@ internal sealed class InspectorPane {
         var scroller = new ScrollViewer {
             Content = stack,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+            HorizontalScrollMode = ScrollMode.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollMode = ScrollMode.Disabled
         };
+        ForwardWheelToOuter(scroller);
         return Ui.Surface(scroller, "CardBackgroundFillColorDefaultBrush", new Thickness(0), 10);
     }
 
@@ -491,10 +497,18 @@ internal sealed class InspectorPane {
     }
 
     // Ultra-fast 2-element code viewer (1 TextBlock for line numbers + 1 RichTextBlock for code) so 1500+ lines never freeze UI!
-    private static UIElement RenderTraditionalCodeView(string content, int hlStart, int hlEnd) {
+    private UIElement RenderTraditionalCodeView(string content, int hlStart, int hlEnd) {
         var lines = content.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         var mono = new FontFamily("Cascadia Code, Consolas, monospace");
         var hlFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 96, 165, 250));
+        var palette = (
+            Comment: new SolidColorBrush(Windows.UI.Color.FromArgb(255, 106, 153, 85)),
+            Str: new SolidColorBrush(Windows.UI.Color.FromArgb(255, 206, 145, 120)),
+            Kw: new SolidColorBrush(Windows.UI.Color.FromArgb(255, 86, 156, 214)),
+            Type: new SolidColorBrush(Windows.UI.Color.FromArgb(255, 78, 201, 176)),
+            Num: new SolidColorBrush(Windows.UI.Color.FromArgb(255, 181, 206, 168)),
+            Key: new SolidColorBrush(Windows.UI.Color.FromArgb(255, 156, 220, 254))
+        );
         int limit = Math.Min(lines.Length, 1200);
         int numDigits = Math.Max(3, limit.ToString().Length);
 
@@ -519,17 +533,20 @@ internal sealed class InspectorPane {
             int lineNo = i + 1;
             nums.Append(lineNo.ToString().PadLeft(numDigits));
             if (i + 1 < limit) nums.Append('\n');
-            var safeLine = Ui.Sanitize(lines[i]) + (i + 1 < limit ? "\n" : "");
+            var safeLine = Ui.Sanitize(lines[i]);
+            var suffix = i + 1 < limit ? "\n" : "";
             bool highlighted = hlStart > 0 && lineNo >= hlStart && lineNo <= Math.Max(hlStart, hlEnd);
             if (highlighted) {
                 FlushNormal();
                 p.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
-                    Text = safeLine,
+                    Text = safeLine + suffix,
                     Foreground = hlFg,
                     FontWeight = new Windows.UI.Text.FontWeight(600)
                 });
+            } else if (safeLine.Length == 0) {
+                normalBuf.Append(suffix);
             } else {
-                normalBuf.Append(safeLine);
+                AppendSyntaxHighlightedLine(safeLine, suffix, p, normalBuf, FlushNormal, palette);
             }
         }
         FlushNormal();
@@ -558,9 +575,60 @@ internal sealed class InspectorPane {
         var scroller = new ScrollViewer {
             Content = grid,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+            HorizontalScrollMode = ScrollMode.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollMode = ScrollMode.Disabled
         };
+        ForwardWheelToOuter(scroller);
         return Ui.Surface(scroller, "CardBackgroundFillColorDefaultBrush", new Thickness(4, 8, 8, 8), 10);
+    }
+
+    private static void AppendSyntaxHighlightedLine(
+        string line,
+        string suffix,
+        Microsoft.UI.Xaml.Documents.Paragraph p,
+        System.Text.StringBuilder normalBuf,
+        Action flushNormal,
+        (SolidColorBrush Comment, SolidColorBrush Str, SolidColorBrush Kw, SolidColorBrush Type, SolidColorBrush Num, SolidColorBrush Key) palette) {
+        try {
+            int pos = 0;
+            foreach (Match m in CodeTokenRegex.Matches(line)) {
+                if (m.Index > pos) normalBuf.Append(line, pos, m.Index - pos);
+                SolidColorBrush? brush = null;
+                if (m.Groups["comment"].Success) brush = palette.Comment;
+                else if (m.Groups["jkey"].Success) brush = palette.Key;
+                else if (m.Groups["str"].Success) brush = palette.Str;
+                else if (m.Groups["kw"].Success) brush = palette.Kw;
+                else if (m.Groups["type"].Success) brush = palette.Type;
+                else if (m.Groups["num"].Success) brush = palette.Num;
+
+                if (brush is not null) {
+                    flushNormal();
+                    p.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = m.Value, Foreground = brush });
+                } else {
+                    normalBuf.Append(m.Value);
+                }
+                pos = m.Index + m.Length;
+            }
+            if (pos < line.Length) normalBuf.Append(line, pos, line.Length - pos);
+            normalBuf.Append(suffix);
+        } catch (RegexMatchTimeoutException) {
+            normalBuf.Append(line).Append(suffix);
+        }
+    }
+
+    private void ForwardWheelToOuter(ScrollViewer inner) {
+        inner.PointerWheelChanged += (_, e) => {
+            var props = e.GetCurrentPoint(inner).Properties;
+            if (props.IsHorizontalMouseWheel) return;
+            var shift = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(Windows.System.VirtualKey.Shift).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+            if (shift) return;
+            var delta = props.MouseWheelDelta;
+            if (delta == 0) return;
+            var targetY = Math.Clamp(mdPreviewScroll.VerticalOffset - delta * 0.85, 0, mdPreviewScroll.ScrollableHeight);
+            mdPreviewScroll.ChangeView(null, targetY, null, disableAnimation: true);
+            e.Handled = true;
+        };
     }
 
     public async Task OpenRemoteFileAsync(string remotePath, string? displayName = null, bool enableChangesOverlay = false) {

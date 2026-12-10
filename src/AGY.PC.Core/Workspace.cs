@@ -670,6 +670,10 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         _ = WatchAsync(selected.Id,epoch,ct);
     }
     private async Task WatchAsync(string sid, int epoch, CancellationToken ct) {
+        if (factory is null) {
+            await WatchPollAsync(sid, epoch, ct).ConfigureAwait(false);
+            return;
+        }
         int failures = 0;
         while (!ct.IsCancellationRequested && epoch == generation) {
             try {
@@ -699,34 +703,55 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                 }
             } catch (Exception error) {
                 if (ct.IsCancellationRequested || epoch != generation) return;
-                // Fallback to a read-only GET snapshot whenever SSE drops or times out, so replies never get stuck!
-                try {
-                    var polled = await Api.JsonAsync<Session>($"sessions/{GatewayClient.Id(sid)}", ct: ct).ConfigureAwait(false);
-                    if (!ct.IsCancellationRequested && epoch == generation && Selected?.Id == sid) {
-                        if (polled.Revision >= Selected.Revision) {
-                            sessionCache[polled.Id] = polled;
-                            Selected = polled;
-                            Reconcile(polled);
-                            ConnectionLabel = polled.Approvals?.Length > 0 ? "等待审批" : polled.Running ? "AGY 正在工作" : "已就绪";
-                            Notice = null;
-                            Publish();
-                        }
-                        if (!polled.Running) {
-                            failures = 0;
-                            if ((polled.Approvals?.Length ?? 0) == 0 && string.IsNullOrEmpty(polled.Error) && Pending is null && profile.Queues.TryGetValue(sid, out var queued) && queued.Count > 0) {
-                                await DrainQueueAsync().ConfigureAwait(false);
-                                return;
-                            }
-                            await ReloadAsync().ConfigureAwait(false);
-                            return;
-                        }
-                    }
-                } catch { }
                 failures++; ConnectionLabel = "连接中断，正在重连";
                 if (failures >= 3) Notice = error is GatewayException ? error.Message : "网络中断，正在重新读取会话；不会自动重发任务。";
                 Publish();
             }
             try { await Task.Delay(TimeSpan.FromSeconds(Math.Min(10,1+failures*2)),ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
+        }
+    }
+
+    // Lightweight 304-aware pseudo-streaming poll loop: avoids multi-MB/sec SSE JSON storms and eliminates UI/GC freezes.
+    private async Task WatchPollAsync(string sid, int epoch, CancellationToken ct) {
+        int failures = 0;
+        while (!ct.IsCancellationRequested && epoch == generation) {
+            try {
+                var currentRev = Selected?.Id == sid ? Selected.Revision : -1;
+                var snapshot = await Api.GetSessionIfModifiedAsync(sid, currentRev, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || epoch != generation || Selected?.Id != sid) return;
+                failures = 0;
+                if (snapshot is not null && snapshot.Revision >= (Selected?.Revision ?? 0)) {
+                    sessionCache[snapshot.Id] = snapshot;
+                    Selected = snapshot;
+                    Reconcile(snapshot);
+                    ConnectionLabel = snapshot.Approvals?.Length > 0 ? "等待审批" : snapshot.Running ? "AGY 正在工作" : "已就绪";
+                    Notice = null;
+                    Publish();
+                }
+                if (Selected?.Running != true) {
+                    if (!ct.IsCancellationRequested && epoch == generation && Selected?.Id == sid && (Selected.Approvals?.Length ?? 0) == 0 && string.IsNullOrEmpty(Selected.Error) && Pending is null && profile.Queues.TryGetValue(sid, out var queued) && queued.Count > 0) {
+                        await DrainQueueAsync().ConfigureAwait(false);
+                        return;
+                    }
+                    await ReloadAsync().ConfigureAwait(false);
+                    if (Selected?.Id == sid && Sessions.FirstOrDefault(s => s.Id == sid) is { } updatedMeta && updatedMeta.Name != Selected.Name) {
+                        Selected = Selected with { Name = updatedMeta.Name };
+                        sessionCache[sid] = Selected;
+                        Publish();
+                    }
+                    return;
+                }
+                await Task.Delay(1100, ct).ConfigureAwait(false);
+            } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
+                return;
+            } catch (Exception error) {
+                if (ct.IsCancellationRequested || epoch != generation) return;
+                failures++;
+                ConnectionLabel = "网络波动，正在重新同步状态";
+                if (failures >= 3) Notice = error is GatewayException ? error.Message : "网络中断，正在重新读取会话；不会自动重发任务。";
+                Publish();
+                try { await Task.Delay(TimeSpan.FromSeconds(Math.Min(8, 1 + failures * 2)), ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
+            }
         }
     }
     public async Task StopAsync() {

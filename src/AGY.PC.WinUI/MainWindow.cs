@@ -1531,10 +1531,10 @@ internal sealed class MainWindow : Window {
             if (signature != key) {
                 var now = DateTimeOffset.UtcNow;
                 var sessionChanged = session != (work.Selected?.Id ?? "new");
-                if (!sessionChanged && work.Selected?.Running == true && (now - lastMessageRenderAt).TotalMilliseconds < 240) {
+                if (!sessionChanged && work.Selected?.Running == true && (now - lastMessageRenderAt).TotalMilliseconds < 850) {
                     if (!pendingMessageRender) {
                         pendingMessageRender = true;
-                        _ = Task.Delay(250).ContinueWith(_ => DispatcherQueue.TryEnqueue(() => {
+                        _ = Task.Delay(880).ContinueWith(_ => DispatcherQueue.TryEnqueue(() => {
                             pendingMessageRender = false;
                             Render();
                         }));
@@ -2632,6 +2632,30 @@ internal sealed class MainWindow : Window {
 
         if (message.Role == "user") {
             if (cleanMessageText.Length > 0) panel.Children.Add(MessageText(cleanMessageText, messageLinks));
+        } else if (isRunningHere) {
+            // Ultra-lightweight pseudo-streaming running view: zero Markdown regex / Expander churn while generating!
+            // Full rich Markdown + Codex Diff renders ONCE when the turn finishes.
+            var recentTools = sections
+                .Where(s => s.Kind == TimelineSectionKind.ToolGroup)
+                .SelectMany(s => s.Tools)
+                .TakeLast(4)
+                .ToArray();
+            var totalTools = sections.Where(s => s.Kind == TimelineSectionKind.ToolGroup).Sum(s => s.Tools.Length);
+            var statusSummary = totalTools > 0 ? $"AGY 正在执行（已进行 {totalTools} 项操作）…" : "AGY 正在思考…";
+            var liveStack = new StackPanel { Spacing = 6 };
+            liveStack.Children.Add(Ui.Inline(new ProgressRing { Width = 14, Height = 14, IsActive = true }, Ui.Caption(statusSummary)));
+            foreach (var t in recentTools) {
+                var brief = TimelinePresentation.DescribeTool(t);
+                var line = Ui.Caption((brief.Active ? "⟳ " : brief.Failed ? "✕ " : "✓ ") + brief.Combined);
+                line.TextWrapping = TextWrapping.NoWrap;
+                line.TextTrimming = TextTrimming.CharacterEllipsis;
+                liveStack.Children.Add(line);
+            }
+            panel.Children.Add(Ui.Surface(liveStack, "LayerFillColorAltBrush", new Thickness(12, 8, 12, 8), 10));
+            if (cleanMessageText.Length > 0) {
+                var liveText = cleanMessageText.Length > 4000 ? "…\n" + cleanMessageText[^4000..] : cleanMessageText;
+                panel.Children.Add(Ui.Prose(liveText, 14));
+            }
         } else if (work.Presentation == "原版") {
             // 原版：按时间线交错完整展开全部思考、工具步骤、阶段进展与最终答复
             if (sections.Length > 0) {
