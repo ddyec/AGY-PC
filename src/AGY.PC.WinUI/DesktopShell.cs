@@ -14,6 +14,19 @@ internal sealed class DesktopShell {
         IsPaneOpen = true
     };
     internal Grid Pages { get; } = new();
+    internal Grid RightPaneHost { get; } = new() { Visibility = Visibility.Collapsed };
+    private readonly Button inspectorToggleBtn;
+    public bool IsInspectorOpen {
+        get => RightPaneHost.Visibility == Visibility.Visible;
+        set {
+            RightPaneHost.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+            inspectorToggleBtn.Background = value
+                ? new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(34, 59, 130, 246))
+                : new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            InspectorToggled?.Invoke(value);
+        }
+    }
+    internal event Action<bool>? InspectorToggled;
     private readonly Dictionary<string, Button> navButtons = new(StringComparer.Ordinal);
     private readonly TextBlock location = Ui.Text("工作区", 12.5);
     private readonly TextBlock policyText = Ui.Caption("逐项审批");
@@ -224,7 +237,12 @@ internal sealed class DesktopShell {
         projectBtn.CornerRadius = new CornerRadius(8);
         ToolTipService.SetToolTip(projectBtn, "切换当前服务器工作区项目");
 
-        var topRight = Ui.Inline(policyBtn, projectBtn);
+        inspectorToggleBtn = Ui.ToolbarButton("检视", null, "展开或收起右侧检视边栏（MD 阅读/检视改动/产物/Todo）", () => IsInspectorOpen = !IsInspectorOpen);
+        inspectorToggleBtn.Content = Ui.Inline(Ui.FluentGlyph("\uE89F", 13.5), Ui.Text("检视", 12));
+        inspectorToggleBtn.MinHeight = 30;
+        inspectorToggleBtn.Height = 30;
+
+        var topRight = Ui.Inline(policyBtn, projectBtn, inspectorToggleBtn);
         topRight.Spacing = 8;
         Grid.SetColumn(topRight, 2);
         top.Children.Add(topRight);
@@ -235,9 +253,15 @@ internal sealed class DesktopShell {
         Grid.SetRow(topDivider, 1);
         content.Children.Add(topDivider);
 
+        var bodyRow = new Grid();
+        bodyRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        bodyRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         Pages.Margin = new Thickness(20, 8, 20, 14);
-        Grid.SetRow(Pages, 2);
-        content.Children.Add(Pages);
+        bodyRow.Children.Add(Pages);
+        Grid.SetColumn(RightPaneHost, 1);
+        bodyRow.Children.Add(RightPaneHost);
+        Grid.SetRow(bodyRow, 2);
+        content.Children.Add(bodyRow);
         View.Content = content;
     }
 

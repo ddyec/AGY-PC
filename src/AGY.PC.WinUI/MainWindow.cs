@@ -65,6 +65,7 @@ internal sealed class MainWindow : Window {
     private readonly Button send, queueBtn, steerBtn, btwBtn, stop, save, latest;
     private readonly FileBrowser files;
     private readonly BuildPane builds;
+    private readonly InspectorPane inspector;
     private readonly StackPanel customSkillsHost = new() { Spacing = 8 }, workspaceSkillsHost = new() { Spacing = 8 };
     private AgySkillItem[] discoveredSkills = [];
     private readonly bool uiCheck;
@@ -206,6 +207,9 @@ internal sealed class MainWindow : Window {
         settings = MakeSettings();
         files = new FileBrowser(this, work, false, false);
         builds = new BuildPane(this, work);
+        inspector = new InspectorPane(this, work, () => shell.IsInspectorOpen = false);
+        shell.RightPaneHost.Children.Add(inspector.View);
+        shell.InspectorToggled += open => { if (open) inspector.RefreshFromWorkspace(force: true); };
         shell.Pages.Children.Add(chat);
         shell.Pages.Children.Add(files.View);
         shell.Pages.Children.Add(skillsPage);
@@ -1544,6 +1548,7 @@ internal sealed class MainWindow : Window {
             History();
             history.IsEnabled = true;
             UpdateSendState();
+            if (shell.IsInspectorOpen) inspector.RefreshFromWorkspace();
         } finally {
             rendering = false;
         }
@@ -3560,6 +3565,10 @@ internal sealed class MainWindow : Window {
         return panel;
     }
 
+    internal UIElement RenderMarkdown(string value) => MessageText(value, []);
+    internal string? ResolveRemotePathPublic(string link) => ResolveRemotePath(link);
+    internal UIElement RenderUnifiedDiffViewPublic(DiffLine[] lines) => RenderUnifiedDiffView(lines);
+
     private async Task OpenLinkAsync(string link, string label) {
         if (Uri.TryCreate(link, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" && string.IsNullOrEmpty(uri.UserInfo)) {
             await Launcher.LaunchUriAsync(uri);
@@ -3569,6 +3578,9 @@ internal sealed class MainWindow : Window {
         if (path is not null) {
             if (IsImageFile(path, null)) {
                 await PreviewImageAsync(path, Path.GetFileName(path));
+            } else if (InspectorPane.IsMarkdownFile(path)) {
+                shell.IsInspectorOpen = true;
+                await inspector.OpenRemoteFileAsync(path, Path.GetFileName(path) is { Length: > 0 } mdName ? mdName : label);
             } else {
                 var saveName = Path.GetFileName(path) is { Length: > 0 } fName ? fName : label;
                 await SaveRemoteAsync(path, saveName);

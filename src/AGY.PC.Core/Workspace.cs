@@ -783,6 +783,25 @@ public sealed class Workspace(IStateStore store) : IDisposable {
         }
         await engine.RunTransferAsync(ct => Api.DownloadAsync(sid, remote, destination, ct)).ConfigureAwait(false);
     }
+    public async Task<string> ReadRemoteTextAsync(string remote, int maxBytes = 512 * 1024) {
+        await VerifyProfileAsync().ConfigureAwait(false);
+        var sid = Selected?.Id ?? Sessions.FirstOrDefault()?.Id ?? await EnsureSessionAsync().ConfigureAwait(false);
+        var tempFile = Path.Combine(Path.GetTempPath(), "agy-preview-" + Guid.NewGuid().ToString("N") + ".tmp");
+        try {
+            await engine.RunTransferAsync(ct => Api.DownloadAsync(sid, remote, tempFile, ct)).ConfigureAwait(false);
+            var info = new FileInfo(tempFile);
+            if (!info.Exists) return "";
+            if (info.Length <= maxBytes) {
+                return await File.ReadAllTextAsync(tempFile, System.Text.Encoding.UTF8).ConfigureAwait(false);
+            }
+            using var fs = new FileStream(tempFile, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var buf = new byte[maxBytes];
+            int read = await fs.ReadAsync(buf.AsMemory(0, maxBytes)).ConfigureAwait(false);
+            return System.Text.Encoding.UTF8.GetString(buf, 0, read) + "\n\n---\n*(文件较大，仅预览前 512 KB，可点击「下载」查看完整内容)*";
+        } finally {
+            try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch { }
+        }
+    }
     public Task<string?> GetCachedImageFileAsync(string remotePath) {
         if (string.IsNullOrWhiteSpace(remotePath) || !Connected) return Task.FromResult<string?>(null);
         var sid = Selected?.Id ?? Sessions.FirstOrDefault()?.Id;

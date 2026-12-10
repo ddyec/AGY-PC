@@ -63,7 +63,8 @@ try {
         'src\AGY.PC.WinUI\DesktopShell.cs',
         'src\AGY.PC.WinUI\VisualPreview.cs',
         'src\AGY.PC.WinUI\FileBrowser.cs',
-        'src\AGY.PC.WinUI\BuildPane.cs'
+        'src\AGY.PC.WinUI\BuildPane.cs',
+        'src\AGY.PC.WinUI\InspectorPane.cs'
     )
     foreach ($relative in $files) {
         $source=Join-Path $payload $relative
