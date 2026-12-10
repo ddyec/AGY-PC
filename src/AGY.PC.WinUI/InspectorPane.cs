@@ -336,7 +336,7 @@ internal sealed class InspectorPane {
         if (showChanges) {
             var (matchedChange, allChanges) = FindTurnChanges(currentRemotePath);
             if (matchedChange is not null) {
-                // Directly show this file's green/red (+N -M) inline diff as the primary view — no duplicate file stacked on top!
+                // Directly replace the reading area with this file's green/red tinted diff — zero duplicate content below!
                 var diffLines = matchedChange.Tools.SelectMany(t => TimelinePresentation.ComputeToolDiff(t).Lines).ToArray();
                 var header = new Grid { ColumnSpacing = 8 };
                 header.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
@@ -349,16 +349,14 @@ internal sealed class InspectorPane {
                 mdPreviewHost.Children.Add(diffLines.Length > 0
                     ? RenderFastDiffSurface(diffLines)
                     : Ui.Caption("（暂无行级差异详情）"));
-            } else {
-                // Current file wasn't edited this turn: show full file first, and put turn-wide +N/-M summary BELOW!
-                if (!string.IsNullOrWhiteSpace(raw)) {
-                    mdPreviewHost.Children.Add(string.IsNullOrEmpty(currentRemotePath) || IsMarkdownFile(currentRemotePath)
-                        ? window.RenderMarkdown(raw)
-                        : RenderTraditionalCodeView(raw, highlightStartLine, highlightEndLine));
-                }
+                return;
             }
-
-            // Always put the turn's edited-files summary (+N -M) cleanly at the BOTTOM (never blocking the top!)
+            // Current file wasn't edited this turn: show full file first, and put turn-wide +N/-M list below.
+            if (!string.IsNullOrWhiteSpace(raw)) {
+                mdPreviewHost.Children.Add(string.IsNullOrEmpty(currentRemotePath) || IsMarkdownFile(currentRemotePath)
+                    ? window.RenderMarkdown(raw)
+                    : RenderTraditionalCodeView(raw, highlightStartLine, highlightEndLine));
+            }
             if (allChanges is { Length: > 0 }) {
                 mdPreviewHost.Children.Add(BuildBottomChangesSummaryCard(allChanges));
             }
@@ -430,39 +428,58 @@ internal sealed class InspectorPane {
         return Ui.Surface(stack, "CardBackgroundFillColorDefaultBrush", new Thickness(10, 8, 10, 8), 10);
     }
 
+    // Chunked contiguous-block diff: full-width green/red tinted row backgrounds (exact IDE diff look) with ~5-15 XAML nodes instead of hundreds!
     private static UIElement RenderFastDiffSurface(DiffLine[] lines) {
-        var greenFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 22, 163, 74));
-        var redFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 239, 68, 68));
+        var greenBg = new SolidColorBrush(Windows.UI.Color.FromArgb(34, 16, 185, 129));
+        var redBg = new SolidColorBrush(Windows.UI.Color.FromArgb(38, 239, 68, 68));
+        var greenFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 34, 197, 94));
+        var redFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 248, 113, 113));
         var mono = new FontFamily("Cascadia Code, Consolas, monospace");
-        var rtb = new RichTextBlock {
-            FontFamily = mono,
-            FontSize = 12.5,
-            TextWrapping = TextWrapping.NoWrap,
-            IsTextSelectionEnabled = true,
-            Padding = new Thickness(8, 6, 10, 8)
-        };
-        var p = new Microsoft.UI.Xaml.Documents.Paragraph();
+        var stack = new StackPanel { Spacing = 0 };
         int cap = Math.Min(lines.Length, 400);
-        for (int i = 0; i < cap; i++) {
-            var line = lines[i];
-            var prefix = line.Kind switch { '+' => "+ ", '-' => "- ", _ => "  " };
-            var run = new Microsoft.UI.Xaml.Documents.Run {
-                Text = prefix + Ui.Sanitize(line.Text) + (i + 1 < cap ? "\n" : "")
+        int i = 0;
+        while (i < cap) {
+            var kind = lines[i].Kind;
+            var sb = new System.Text.StringBuilder();
+            while (i < cap && lines[i].Kind == kind) {
+                var prefix = kind switch { '+' => "+  ", '-' => "-  ", _ => "   " };
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(prefix).Append(Ui.Sanitize(lines[i].Text));
+                i++;
+            }
+            var tb = new TextBlock {
+                Text = sb.ToString(),
+                FontFamily = mono,
+                FontSize = 12.5,
+                LineHeight = 19,
+                TextWrapping = TextWrapping.NoWrap,
+                IsTextSelectionEnabled = true
             };
-            if (line.Kind == '+') run.Foreground = greenFg;
-            else if (line.Kind == '-') run.Foreground = redFg;
-            p.Inlines.Add(run);
+            if (kind == '+') tb.Foreground = greenFg;
+            else if (kind == '-') tb.Foreground = redFg;
+            else tb.Opacity = 0.68;
+
+            var block = new Border {
+                Padding = new Thickness(10, 3, 12, 3),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Child = tb
+            };
+            if (kind == '+') block.Background = greenBg;
+            else if (kind == '-') block.Background = redBg;
+            stack.Children.Add(block);
         }
         if (lines.Length > cap) {
-            p.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = $"\n… 共 {lines.Length} 行改动，已折叠其余 {lines.Length - cap} 行以保证零卡顿" });
+            stack.Children.Add(new Border {
+                Padding = new Thickness(10, 6, 10, 6),
+                Child = Ui.Caption($"… 共 {lines.Length} 行改动，已折叠其余 {lines.Length - cap} 行以保持流畅")
+            });
         }
-        rtb.Blocks.Add(p);
         var scroller = new ScrollViewer {
-            Content = rtb,
+            Content = stack,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
-        return Ui.Surface(scroller, "CardBackgroundFillColorDefaultBrush", new Thickness(4, 4, 4, 4), 10);
+        return Ui.Surface(scroller, "CardBackgroundFillColorDefaultBrush", new Thickness(0), 10);
     }
 
     private static bool PathsMatch(string a, string b) {

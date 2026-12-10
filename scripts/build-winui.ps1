@@ -37,7 +37,7 @@ Get-ChildItem -LiteralPath $output -Directory | Where-Object {
     $_.Name -notin $keepDirs -and ($_.Name -match '^[a-z]{2,3}(-[A-Za-z0-9]{2,8}){0,2}$')
 } | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
 Get-ChildItem -LiteralPath $output -Filter '*.pdb' -File | Remove-Item -Force -ErrorAction SilentlyContinue
-$archive=Join-Path (Get-Location) "dist/AGY-PC-2.0.0-beta.18-$Runtime.zip"
+$archive=Join-Path (Get-Location) "dist/AGY-PC-2.0.0-beta.19-$Runtime.zip"
 if (Test-Path $archive) { Remove-Item $archive }
 Compress-Archive -Path "$output/*" -DestinationPath $archive
 Write-Host "Windows 构建完成：$archive"

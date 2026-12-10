@@ -1814,35 +1814,52 @@ internal sealed class MainWindow : Window {
     }
 
     private static UIElement RenderUnifiedDiffView(DiffLine[] lines) {
-        var greenFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 22, 163, 74));
-        var redFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 239, 68, 68));
+        var greenBg = new SolidColorBrush(Windows.UI.Color.FromArgb(34, 16, 185, 129));
+        var redBg = new SolidColorBrush(Windows.UI.Color.FromArgb(38, 239, 68, 68));
+        var greenFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 34, 197, 94));
+        var redFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 248, 113, 113));
         var mono = new FontFamily("Cascadia Code, Consolas, monospace");
-        var rtb = new RichTextBlock {
-            FontFamily = mono,
-            FontSize = 12,
-            TextWrapping = TextWrapping.NoWrap,
-            IsTextSelectionEnabled = true,
-            Padding = new Thickness(10, 6, 10, 6)
-        };
-        var p = new Microsoft.UI.Xaml.Documents.Paragraph();
+        var stack = new StackPanel { Spacing = 0 };
         int cap = Math.Min(lines.Length, 240);
-        for (int i = 0; i < cap; i++) {
-            var line = lines[i];
-            var prefix = line.Kind switch { '+' => "+ ", '-' => "- ", _ => "  " };
-            var run = new Microsoft.UI.Xaml.Documents.Run {
-                Text = prefix + Ui.Sanitize(line.Text) + (i + 1 < cap ? "\n" : "")
+        int i = 0;
+        while (i < cap) {
+            var kind = lines[i].Kind;
+            var sb = new System.Text.StringBuilder();
+            while (i < cap && lines[i].Kind == kind) {
+                var prefix = kind switch { '+' => "+  ", '-' => "-  ", _ => "   " };
+                if (sb.Length > 0) sb.Append('\n');
+                sb.Append(prefix).Append(Ui.Sanitize(lines[i].Text));
+                i++;
+            }
+            var tb = new TextBlock {
+                Text = sb.ToString(),
+                FontFamily = mono,
+                FontSize = 12,
+                LineHeight = 18,
+                TextWrapping = TextWrapping.NoWrap,
+                IsTextSelectionEnabled = true
             };
-            if (line.Kind == '+') run.Foreground = greenFg;
-            else if (line.Kind == '-') run.Foreground = redFg;
-            p.Inlines.Add(run);
+            if (kind == '+') tb.Foreground = greenFg;
+            else if (kind == '-') tb.Foreground = redFg;
+            else tb.Opacity = 0.65;
+            var block = new Border {
+                Padding = new Thickness(10, 3, 10, 3),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Child = tb
+            };
+            if (kind == '+') block.Background = greenBg;
+            else if (kind == '-') block.Background = redBg;
+            stack.Children.Add(block);
         }
         if (lines.Length > cap) {
-            p.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = $"\n… 其余 {lines.Length - cap} 行已折叠以保持流畅" });
+            stack.Children.Add(new Border {
+                Padding = new Thickness(10, 4, 10, 4),
+                Child = Ui.Caption($"… 其余 {lines.Length - cap} 行已折叠以保持流畅")
+            });
         }
-        rtb.Blocks.Add(p);
 
         return new ScrollViewer {
-            Content = rtb,
+            Content = stack,
             MaxHeight = 260,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto
