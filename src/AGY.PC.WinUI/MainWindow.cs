@@ -3568,6 +3568,8 @@ internal sealed class MainWindow : Window {
     internal UIElement RenderMarkdown(string value) => MessageText(value, []);
     internal string? ResolveRemotePathPublic(string link) => ResolveRemotePath(link);
     internal UIElement RenderUnifiedDiffViewPublic(DiffLine[] lines) => RenderUnifiedDiffView(lines);
+    internal Task LoadImageThumbnailPublicAsync(string remotePath, Image targetImage, UIElement placeholder) => LoadImageThumbnailAsync(remotePath, targetImage, placeholder);
+    internal static StackPanel RenderDiffBadgePublic(int added, int removed) => RenderDiffBadge(added, removed);
 
     private async Task OpenLinkAsync(string link, string label) {
         if (Uri.TryCreate(link, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" && string.IsNullOrEmpty(uri.UserInfo)) {
@@ -3578,9 +3580,11 @@ internal sealed class MainWindow : Window {
         if (path is not null) {
             if (IsImageFile(path, null)) {
                 await PreviewImageAsync(path, Path.GetFileName(path));
-            } else if (InspectorPane.IsMarkdownFile(path)) {
+            } else if (InspectorPane.CanReadInSidebar(path)) {
+                var anchorIdx = link.IndexOf('#');
+                var pathWithAnchor = anchorIdx >= 0 ? path + link[anchorIdx..] : path;
                 shell.IsInspectorOpen = true;
-                await inspector.OpenRemoteFileAsync(path, Path.GetFileName(path) is { Length: > 0 } mdName ? mdName : label);
+                await inspector.OpenRemoteFileAsync(pathWithAnchor, Path.GetFileName(path) is { Length: > 0 } docName ? docName : label);
             } else {
                 var saveName = Path.GetFileName(path) is { Length: > 0 } fName ? fName : label;
                 await SaveRemoteAsync(path, saveName);
