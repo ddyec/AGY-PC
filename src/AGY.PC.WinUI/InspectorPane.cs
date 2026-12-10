@@ -22,17 +22,18 @@ internal sealed class InspectorPane {
     private string activeTab = "md";
 
     // Tab 1: Markdown reader / diff inspector / editor
-    private readonly TextBlock mdTitle = Ui.Title("Markdown 阅读器", 13.5);
-    private readonly TextBlock mdPathCaption = Ui.Caption("纯阅读 Markdown 文档，或切换「检视改动」查看本轮文件 Diff");
-    private readonly Button mdPreviewToggle, mdDiffToggle, mdEditToggle, mdDownloadBtn;
+    private readonly TextBlock mdTitle = Ui.Title("Markdown 阅读器", 13);
+    private readonly Button mdPreviewToggle, mdDiffToggle, mdEditToggle;
+    private readonly Button expandBtn;
+    private bool wideMode;
     private readonly ScrollViewer mdPreviewScroll;
-    private readonly StackPanel mdPreviewHost = new() { Spacing = 8 };
+    private readonly StackPanel mdPreviewHost = new() { Spacing = 10 };
     private readonly TextBox mdEditor = new() {
         AcceptsReturn = true,
         TextWrapping = TextWrapping.Wrap,
         FontFamily = new FontFamily("Cascadia Code, Consolas, monospace"),
         FontSize = 13,
-        PlaceholderText = "在此编写或粘贴 Markdown 内容，切换到「纯阅读」即可实时预览…",
+        PlaceholderText = "在此编写或粘贴 Markdown 内容，切换到「阅读」即可实时预览…",
         CornerRadius = new CornerRadius(10)
     };
     private string mdMode = "read"; // "read" | "diff" | "edit"
@@ -58,49 +59,38 @@ internal sealed class InspectorPane {
         this.window = window;
         this.work = work;
 
-        var rootGrid = new Grid { RowSpacing = 10, Padding = new Thickness(12, 10, 12, 12) };
-        rootGrid.RowDefinitions.Add(new() { Height = GridLength.Auto }); // Header
-        rootGrid.RowDefinitions.Add(new() { Height = GridLength.Auto }); // 4-tab bar
+        var rootGrid = new Grid { RowSpacing = 8, Padding = new Thickness(12, 8, 12, 10) };
+        rootGrid.RowDefinitions.Add(new() { Height = GridLength.Auto }); // Compact unified top bar (tabs + widen + close)
         rootGrid.RowDefinitions.Add(new() { Height = GridLength.Auto }); // Divider
-        rootGrid.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); // Body
+        rootGrid.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) }); // Full-height body
 
-        // Header row
-        var headerRow = new Grid { ColumnSpacing = 8 };
-        headerRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        headerRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        var headerTitle = Ui.Inline(Ui.FluentGlyph("\uE89F", 14), Ui.Title("检视边栏", 14.5));
-        headerTitle.Spacing = 8;
-        headerRow.Children.Add(headerTitle);
-        var closeBtn = Ui.Icon(Symbol.Cancel, "收起右侧检视边栏", onClose);
-        closeBtn.Width = 28;
-        closeBtn.Height = 28;
-        closeBtn.MinWidth = 28;
-        closeBtn.MinHeight = 28;
-        Grid.SetColumn(closeBtn, 1);
-        headerRow.Children.Add(closeBtn);
-        rootGrid.Children.Add(headerRow);
+        // Single compact top bar: 4 tabs on left, Widen & Close icons on right
+        var topBar = new Grid { ColumnSpacing = 4 };
+        topBar.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        topBar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        topBar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
 
-        // 4 compact tabs matching user's sketch
-        var tabGrid = new Grid { ColumnSpacing = 4 };
+        var tabGrid = new Grid { ColumnSpacing = 2 };
         for (int i = 0; i < 4; i++) tabGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         var specs = new[] {
-            ("md", "文档", "\uE70F", "Markdown 阅读与简易编辑器"),
+            ("md", "文档", "\uE70F", "Markdown 阅读 / 检视改动 / 编辑"),
             ("artifacts", "产物", "\uE8B7", "检视 AI 产物、上传文件与本机构建包"),
             ("notices", "说明", "\uE946", "AI 提醒 Notice、README 与项目规则"),
             ("todo", "Todo", "\uE73A", "当前轮次 Todo 清单与完成进度")
         };
         for (int i = 0; i < specs.Length; i++) {
             var (id, label, glyph, tip) = specs[i];
-            var inner = Ui.Inline(Ui.FluentGlyph(glyph, 12.5), Ui.Text(label, 12));
-            inner.Spacing = 5;
+            var inner = Ui.Inline(Ui.FluentGlyph(glyph, 12), Ui.Text(label, 12));
+            inner.Spacing = 4;
             inner.HorizontalAlignment = HorizontalAlignment.Center;
             var btn = new Button {
                 Content = inner,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Center,
-                Padding = new Thickness(6, 6, 6, 6),
-                MinHeight = 32,
-                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(4, 5, 4, 5),
+                MinHeight = 30,
+                Height = 30,
+                CornerRadius = new CornerRadius(7),
                 BorderThickness = new Thickness(0),
                 Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent)
             };
@@ -111,73 +101,124 @@ internal sealed class InspectorPane {
             tabGrid.Children.Add(btn);
             tabButtons[id] = btn;
         }
-        Grid.SetRow(tabGrid, 1);
-        rootGrid.Children.Add(tabGrid);
+        topBar.Children.Add(tabGrid);
+
+        expandBtn = Ui.Icon(Symbol.FullScreen, "切换宽屏阅读（460px / 680px）", () => {
+            wideMode = !wideMode;
+            if (View is not null) View.Width = wideMode ? 680 : 460;
+            if (expandBtn is not null) expandBtn.Content = Ui.Glyph(wideMode ? Symbol.BackToWindow : Symbol.FullScreen, 13.5);
+        });
+        expandBtn.Width = 28;
+        expandBtn.Height = 28;
+        expandBtn.MinWidth = 28;
+        expandBtn.MinHeight = 28;
+        Grid.SetColumn(expandBtn, 1);
+        topBar.Children.Add(expandBtn);
+
+        var closeBtn = Ui.Icon(Symbol.Cancel, "收起右侧检视边栏", onClose);
+        closeBtn.Width = 28;
+        closeBtn.Height = 28;
+        closeBtn.MinWidth = 28;
+        closeBtn.MinHeight = 28;
+        Grid.SetColumn(closeBtn, 2);
+        topBar.Children.Add(closeBtn);
+        rootGrid.Children.Add(topBar);
 
         var div = Ui.Divider();
-        Grid.SetRow(div, 2);
+        Grid.SetRow(div, 1);
         rootGrid.Children.Add(div);
 
-        // Tab 1: MD Reader / Editor
+        // Tab 1: MD Reader / Diff / Editor — ONE single compact action row!
         mdTitle.TextWrapping = TextWrapping.NoWrap;
         mdTitle.TextTrimming = TextTrimming.CharacterEllipsis;
-        mdPathCaption.TextWrapping = TextWrapping.NoWrap;
-        mdPathCaption.TextTrimming = TextTrimming.CharacterEllipsis;
+        mdTitle.VerticalAlignment = VerticalAlignment.Center;
 
-        mdPreviewToggle = Ui.ToolbarButton("纯阅读", Symbol.PreviewLink, "以 GFM Markdown 富文本阅读", () => SetMdMode("read"));
-        mdDiffToggle = Ui.ToolbarButton("检视改动", Symbol.Document, "以红绿 Diff 视图检视本轮文件改动", () => SetMdMode("diff"));
-        mdEditToggle = Ui.ToolbarButton("编辑", Symbol.Edit, "编辑 Markdown 源码", () => SetMdMode("edit"));
-        var mdCopyBtn = Ui.ToolbarButton("复制", Symbol.Copy, "复制当前 Markdown 全文", () => window.Copy(mdEditor.Text));
-        mdDownloadBtn = Ui.ToolbarButton("保存", Symbol.Save, "保存到本地文件", () => window.RunNonBlocking(SaveCurrentMdAsync));
-        var mdSendBtn = Ui.ToolbarButton("发到输入框", Symbol.Send, "将当前 Markdown 插入对话输入框", () => {
+        static Button CompactSeg(string text, string tip, Action click) {
+            var b = Ui.Button(text, click);
+            b.MinHeight = 26;
+            b.Height = 26;
+            b.Padding = new Thickness(8, 2, 8, 2);
+            b.FontSize = 11.5;
+            b.CornerRadius = new CornerRadius(6);
+            b.BorderThickness = new Thickness(0);
+            ToolTipService.SetToolTip(b, tip);
+            return b;
+        }
+
+        mdPreviewToggle = CompactSeg("阅读", "纯阅读 GFM Markdown", () => SetMdMode("read"));
+        mdDiffToggle = CompactSeg("改动", "红绿 Diff 检视本轮改动", () => SetMdMode("diff"));
+        mdEditToggle = CompactSeg("编辑", "编辑 Markdown 源码", () => SetMdMode("edit"));
+
+        var moreMenu = new MenuFlyout();
+        void AddMenuItem(string text, Symbol sym, Action act) {
+            var mi = new MenuFlyoutItem { Text = text, Icon = new SymbolIcon(sym) };
+            mi.Click += (_, _) => act();
+            moreMenu.Items.Add(mi);
+        }
+        AddMenuItem("复制全文", Symbol.Copy, () => window.Copy(mdEditor.Text));
+        AddMenuItem("保存到本地", Symbol.Save, () => window.RunNonBlocking(SaveCurrentMdAsync));
+        AddMenuItem("发送到输入框", Symbol.Send, () => {
             var text = mdEditor.Text.Trim();
             if (text.Length == 0) return;
             var existing = work.Draft.Text;
             work.UpdateDraft(string.IsNullOrWhiteSpace(existing) ? text : existing.TrimEnd() + "\n\n" + text);
             window.ChatPage();
         });
-        var mdToolbar = Ui.Wrap(6, 6, mdPreviewToggle, mdDiffToggle, mdEditToggle, mdCopyBtn, mdDownloadBtn, mdSendBtn);
+        moreMenu.Items.Add(new MenuFlyoutSeparator());
+        AddMenuItem("打开 README.md", Symbol.Document, () => OpenWorkspaceDoc("README.md"));
+        AddMenuItem("打开 AGENTS.md", Symbol.ProtectedDocument, () => OpenWorkspaceDoc("AGENTS.md"));
+        AddMenuItem("打开 TODO.md", Symbol.Bullets, () => OpenWorkspaceDoc("TODO.md"));
+        AddMenuItem("新建 Markdown 便签", Symbol.Add, () => {
+            currentRemotePath = null;
+            currentDocName = "notes.md";
+            mdTitle.Text = "Markdown 便签";
+            ToolTipService.SetToolTip(mdTitle, "本地临时便签");
+            mdEditor.Text = "# 便签\n\n- [ ] 待办事项 1\n- [ ] 待办事项 2\n";
+            SetMdMode("edit");
+        });
+
+        var moreBtn = new Button {
+            Content = Ui.Glyph(Symbol.More, 13),
+            Width = 26,
+            Height = 26,
+            MinWidth = 26,
+            MinHeight = 26,
+            Padding = new Thickness(0),
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            Flyout = moreMenu
+        };
+        ToolTipService.SetToolTip(moreBtn, "更多操作（复制、保存、打开 README/AGENTS/TODO、新建便签）");
+
+        var mdBar = new Grid { ColumnSpacing = 6 };
+        mdBar.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        mdBar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        mdBar.Children.Add(mdTitle);
+        var modeControls = Ui.Inline(mdPreviewToggle, mdDiffToggle, mdEditToggle, moreBtn);
+        modeControls.Spacing = 2;
+        Grid.SetColumn(modeControls, 1);
+        mdBar.Children.Add(modeControls);
 
         mdPreviewScroll = new ScrollViewer {
             Content = mdPreviewHost,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            Padding = new Thickness(2, 4, 8, 12)
+            Padding = new Thickness(4, 6, 12, 16)
         };
         mdEditor.Visibility = Visibility.Collapsed;
         mdEditor.TextChanged += (_, _) => {
             if (mdMode == "read") RenderMdPreview();
         };
 
-        var mdQuickDocs = Ui.Wrap(6, 6,
-            Ui.ToolbarButton("README.md", null, "加载工作区 README.md", () => OpenWorkspaceDoc("README.md")),
-            Ui.ToolbarButton("AGENTS.md", null, "加载工作区 AGENTS.md", () => OpenWorkspaceDoc("AGENTS.md")),
-            Ui.ToolbarButton("TODO.md", null, "加载工作区 TODO.md", () => OpenWorkspaceDoc("TODO.md")),
-            Ui.ToolbarButton("新建便签", Symbol.Add, "清空并新建 Markdown 便签", () => {
-                currentRemotePath = null;
-                currentDocName = "notes.md";
-                mdTitle.Text = "Markdown 便签";
-                mdPathCaption.Text = "本地临时便签 · 切换「纯阅读」即可预览";
-                mdEditor.Text = "# 便签\n\n- [ ] 待办事项 1\n- [ ] 待办事项 2\n";
-                SetMdMode("edit");
-            }));
-
-        var mdGrid = new Grid { RowSpacing = 8 };
-        mdGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        mdGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        var mdGrid = new Grid { RowSpacing = 6 };
         mdGrid.RowDefinitions.Add(new() { Height = GridLength.Auto });
         mdGrid.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        var mdHeaderStack = Ui.Stack(mdTitle, mdPathCaption);
-        mdHeaderStack.Spacing = 2;
-        mdGrid.Children.Add(mdHeaderStack);
-        Grid.SetRow(mdToolbar, 1);
-        mdGrid.Children.Add(mdToolbar);
-        Grid.SetRow(mdQuickDocs, 2);
-        mdGrid.Children.Add(mdQuickDocs);
+        mdGrid.Children.Add(mdBar);
         var mdBodyHost = new Grid();
         mdBodyHost.Children.Add(mdPreviewScroll);
         mdBodyHost.Children.Add(mdEditor);
-        Grid.SetRow(mdBodyHost, 3);
+        Grid.SetRow(mdBodyHost, 1);
         mdGrid.Children.Add(mdBodyHost);
         tabViews["md"] = mdGrid;
 
@@ -210,11 +251,11 @@ internal sealed class InspectorPane {
 
         var bodyHost = new Grid();
         foreach (var v in tabViews.Values) bodyHost.Children.Add(v);
-        Grid.SetRow(bodyHost, 3);
+        Grid.SetRow(bodyHost, 2);
         rootGrid.Children.Add(bodyHost);
 
         View = (Border)XamlReader.Load("<Border xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' Background='{ThemeResource LayerFillColorDefaultBrush}' BorderBrush='{ThemeResource DividerStrokeColorDefaultBrush}' BorderThickness='1,0,0,0'/>");
-        View.Width = 396;
+        View.Width = 460;
         View.Child = rootGrid;
 
         mdEditor.Text = "# Markdown 阅读器\n\n- **纯阅读**：点击对话中的 `.md` 超链接，直接在此按 GFM Markdown 渲染。\n- **检视改动**：切换到「检视改动」模式，以红绿 Diff 视图检视本轮所有文件修改。\n- **编辑**：随时当作 Markdown 便签编辑并发送到输入框。";
@@ -274,8 +315,8 @@ internal sealed class InspectorPane {
         SelectTab("md");
         SetMdMode("diff");
         if (!string.IsNullOrWhiteSpace(focusPath)) {
-            mdTitle.Text = "检视改动 · " + Path.GetFileName(focusPath);
-            mdPathCaption.Text = focusPath;
+            mdTitle.Text = "改动 · " + Path.GetFileName(focusPath);
+            ToolTipService.SetToolTip(mdTitle, focusPath);
         }
     }
 
@@ -284,14 +325,14 @@ internal sealed class InspectorPane {
         var latestAssistant = (work.Selected?.Messages ?? []).LastOrDefault(m => m.Role == "assistant");
         if (latestAssistant is null) {
             mdTitle.Text = "检视改动";
-            mdPathCaption.Text = "当前会话暂无文件改动记录";
+            ToolTipService.SetToolTip(mdTitle, "当前会话暂无文件改动记录");
             mdPreviewHost.Children.Add(Ui.Caption("当 AGY 修改代码或 Markdown 文件后，这里会以红绿 Diff 视图展示全部改动。"));
             return;
         }
         var turn = TimelinePresentation.Build(latestAssistant, work.Selected?.Running == true);
         var settled = TimelinePresentation.SummarizeSettled(turn.Sections);
-        mdTitle.Text = $"检视改动 · {settled.FileChanges.Length} 个文件";
-        mdPathCaption.Text = $"+{settled.TotalAdded} -{settled.TotalRemoved}";
+        mdTitle.Text = $"检视改动 · {settled.FileChanges.Length} 文件 (+{settled.TotalAdded} -{settled.TotalRemoved})";
+        ToolTipService.SetToolTip(mdTitle, $"共 {settled.FileChanges.Length} 个文件改动");
         if (settled.FileChanges.Length == 0) {
             mdPreviewHost.Children.Add(Ui.Caption("当前轮次未产生文件修改。"));
             return;
@@ -342,7 +383,7 @@ internal sealed class InspectorPane {
         currentRemotePath = cleanPath;
         currentDocName = string.IsNullOrWhiteSpace(name) ? "document.md" : name;
         mdTitle.Text = currentDocName;
-        mdPathCaption.Text = cleanPath;
+        ToolTipService.SetToolTip(mdTitle, cleanPath);
         mdPreviewHost.Children.Clear();
         mdPreviewHost.Children.Add(Ui.Caption("正在加载 " + currentDocName + " …"));
         SetMdMode("read");

@@ -3233,9 +3233,9 @@ internal sealed class MainWindow : Window {
                         FontWeight = new Windows.UI.Text.FontWeight(600)
                     });
                 } else if (m.Groups["bold"].Success) {
-                    var token = m.Value;
+                    var token = m.Value[2..^2].Replace("`", "");
                     tb.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
-                        Text = Ui.Sanitize(token[2..^2]),
+                        Text = Ui.Sanitize(token),
                         FontWeight = new Windows.UI.Text.FontWeight(700)
                     });
                 } else if (m.Groups["strike"].Success) {
