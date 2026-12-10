@@ -1441,35 +1441,61 @@ internal sealed class MainWindow : Window {
                 var capturedRef = r;
                 if (!r.Directory && IsImageFile(r.Path)) {
                     var thumbImg = new Image {
-                        Stretch = Stretch.Uniform,
-                        MaxWidth = 96,
-                        MaxHeight = 56,
+                        Stretch = Stretch.UniformToFill,
+                        Width = 36,
+                        Height = 36,
                         HorizontalAlignment = HorizontalAlignment.Center,
                         VerticalAlignment = VerticalAlignment.Center
                     };
-                    var thumbHost = new Grid {
-                        MinWidth = 48,
-                        MinHeight = 36,
-                        MaxWidth = 96,
-                        MaxHeight = 56,
-                        CornerRadius = new CornerRadius(6)
+                    var thumbHost = new Border {
+                        Width = 36,
+                        Height = 36,
+                        CornerRadius = new CornerRadius(6),
+                        Child = new Grid {
+                            Children = { }
+                        }
                     };
-                    var thumbIcon = Ui.Glyph(Symbol.Pictures, 16);
+                    var thumbIcon = Ui.Glyph(Symbol.Pictures, 15);
                     thumbIcon.Opacity = 0.6;
-                    thumbHost.Children.Add(thumbIcon);
-                    thumbHost.Children.Add(thumbImg);
+                    ((Grid)thumbHost.Child).Children.Add(thumbIcon);
+                    ((Grid)thumbHost.Child).Children.Add(thumbImg);
                     if (!uiCheck) _ = LoadImageThumbnailAsync(capturedRef.Path, thumbImg, thumbIcon);
 
-                    var previewBtn = Ui.Button(capturedRef.Label, () => Run(() => PreviewImageAsync(capturedRef.Path, capturedRef.Label)));
-                    previewBtn.Content = Ui.Inline(thumbHost, Ui.Caption(capturedRef.Label));
-                    previewBtn.Padding = new Thickness(6, 4, 8, 4);
-                    previewBtn.CornerRadius = new CornerRadius(8);
+                    var labelTb = Ui.Caption(capturedRef.Label);
+                    labelTb.TextWrapping = TextWrapping.NoWrap;
+                    labelTb.TextTrimming = TextTrimming.CharacterEllipsis;
+                    labelTb.MaxWidth = 200;
+                    labelTb.VerticalAlignment = VerticalAlignment.Center;
+
+                    var previewBtn = new Button {
+                        Content = Ui.Inline(thumbHost, labelTb),
+                        Padding = new Thickness(2, 2, 6, 2),
+                        MinHeight = 36,
+                        CornerRadius = new CornerRadius(6),
+                        Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                        BorderThickness = new Thickness(0)
+                    };
+                    previewBtn.Click += (_, _) => RunNonBlocking(() => PreviewImageAsync(capturedRef.Path, capturedRef.Label));
                     ToolTipService.SetToolTip(previewBtn, "点击全屏完整预览此图片");
 
-                    var removeBtn = Ui.ToolbarButton("×", null, "移除此图片", () => Run(() => { work.RemoveReference(capturedRef.Path); return Task.CompletedTask; }));
+                    var removeBtn = new Button {
+                        Content = Ui.Text("×", 13),
+                        Width = 26,
+                        Height = 26,
+                        MinWidth = 26,
+                        MinHeight = 26,
+                        Padding = new Thickness(0),
+                        CornerRadius = new CornerRadius(6),
+                        Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                        BorderThickness = new Thickness(0),
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    removeBtn.Click += (_, _) => RunNonBlocking(() => { work.RemoveReference(capturedRef.Path); return Task.CompletedTask; });
+                    ToolTipService.SetToolTip(removeBtn, "移除此图片");
+
                     var chipRow = Ui.Inline(previewBtn, removeBtn);
                     chipRow.Spacing = 2;
-                    references.Children.Add(chipRow);
+                    references.Children.Add(Ui.Surface(chipRow, "CardBackgroundFillColorDefaultBrush", new Thickness(6, 4, 6, 4), 10));
                 } else {
                     var chip = Ui.ToolbarButton("@ " + capturedRef.Label + "  ×", null, "移除此引用", () => Run(() => { work.RemoveReference(capturedRef.Path); return Task.CompletedTask; }));
                     references.Children.Add(chip);
@@ -3562,11 +3588,13 @@ internal sealed class MainWindow : Window {
             Title = title,
             Content = content,
             PrimaryButtonText = primary,
-            CloseButtonText = "取消",
+            CloseButtonText = primary == "关闭" ? "" : "取消",
             DefaultButton = ContentDialogButton.Primary,
             RequestedTheme = root.RequestedTheme,
             CornerRadius = new CornerRadius(14)
         };
+        dialog.Resources["ContentDialogMaxWidth"] = 760d;
+        dialog.Resources["ContentDialogMinWidth"] = 480d;
         if (secondary is not null) dialog.SecondaryButtonText = secondary;
         return await dialog.ShowAsync();
     }

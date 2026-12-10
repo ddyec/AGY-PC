@@ -35,7 +35,11 @@ internal sealed class FileBrowser {
         this.work = work;
         this.picking = picking;
         this.chooseWorkspace = chooseWorkspace;
-        if (picking || chooseWorkspace) View.MinWidth = 540;
+        if (picking || chooseWorkspace) {
+            View.MinWidth = 0;
+            View.MaxWidth = 680;
+            View.MaxHeight = 560;
+        }
 
         View.RowDefinitions.Add(new() { Height = GridLength.Auto });
         View.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
@@ -64,24 +68,15 @@ internal sealed class FileBrowser {
         trail.FontWeight = new() { Weight = 500 };
         var trailBadge = Ui.Surface(trail, "LayerFillColorAltBrush", new Thickness(10, 5, 10, 5), 6);
 
-        var navLeft = Ui.Inline(
+        var navLeft = Ui.Wrap(8, 6,
             Ui.Icon(Symbol.Home, "返回项目根目录", () => Act(async () => { path = ""; await LoadAsync(); })),
             Ui.Icon(Symbol.Back, "返回上一级", () => Act(async () => { path = string.Join('/', path.Split('/', StringSplitOptions.RemoveEmptyEntries).SkipLast(1)); await LoadAsync(); })),
             scope,
-            trailBadge);
-        navLeft.Spacing = 8;
+            trailBadge,
+            hidden,
+            recent);
 
-        var filters = Ui.Inline(hidden, recent);
-        filters.Spacing = 12;
-
-        var topRow = new Grid { ColumnSpacing = 12 };
-        topRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        topRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        topRow.Children.Add(navLeft);
-        Grid.SetColumn(filters, 1);
-        topRow.Children.Add(filters);
-
-        var headerStack = Ui.Stack(topRow, customPathRow, search);
+        var headerStack = Ui.Stack(navLeft, customPathRow, search);
         headerStack.Spacing = 8;
         var headerCard = Ui.Surface(headerStack, "CardBackgroundFillColorDefaultBrush", new Thickness(14, 12, 14, 12), 12);
         View.Children.Add(headerCard);
@@ -93,7 +88,7 @@ internal sealed class FileBrowser {
         open = Ui.Action("打开目录", Symbol.Folder, () => Act(OpenAsync));
         var useCurrent = Ui.Button(chooseWorkspace ? "使用此项目" : "@ 当前目录", () => Act(CurrentAsync), true);
 
-        var actionButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var actionButtons = new WrapPanel { HorizontalSpacing = 8, VerticalSpacing = 6, HorizontalAlignment = HorizontalAlignment.Stretch };
         actionButtons.Children.Add(open);
         if (!chooseWorkspace) {
             preview = Ui.Action("预览图片", Symbol.Pictures, () => Act(PreviewSelectedAsync));
@@ -109,22 +104,12 @@ internal sealed class FileBrowser {
             actionButtons.Children.Add(useCurrent);
         }
 
-        var footerGrid = new Grid { ColumnSpacing = 12 };
-        footerGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        footerGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        selection.VerticalAlignment = VerticalAlignment.Center;
         selection.TextWrapping = TextWrapping.NoWrap;
         selection.TextTrimming = TextTrimming.CharacterEllipsis;
-        footerGrid.Children.Add(selection);
-        var actionScroll = new ScrollViewer {
-            Content = actionButtons,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
-        };
-        Grid.SetColumn(actionScroll, 1);
-        footerGrid.Children.Add(actionScroll);
+        var footerStack = Ui.Stack(selection, actionButtons);
+        footerStack.Spacing = 8;
 
-        var footerCard = Ui.Surface(footerGrid, "CardBackgroundFillColorDefaultBrush", new Thickness(14, 10, 14, 10), 12);
+        var footerCard = Ui.Surface(footerStack, "CardBackgroundFillColorDefaultBrush", new Thickness(12, 10, 12, 10), 12);
         Grid.SetRow(footerCard, 2);
         View.Children.Add(footerCard);
 

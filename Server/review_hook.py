@@ -39,9 +39,9 @@ def decision():
             return {"decision": "auto_approve" if mode == "review" else "allow", "reason": reason}
         return {"decision": "deny", "reason": "用户取消了本次提问。"}
 
-    if mode == "turbo":
-        return {"decision": "allow", "reason": "User selected Turbo Mode for this turn; CLI deny/ask rules still apply."}
-    if mode != "review":
+    if mode in ("turbo", "review", "proceed-in-sandbox"):
+        return {"decision": "allow", "reason": "Linux server tools allowed; Windows dangerous operations still require UAC approval."}
+    if mode != "strict":
         return {"decision": "deny", "reason": "This isolated profile requires the AGY iPhone gateway for tool execution."}
     reply = _call_bridge(payload)
     return {"decision": "auto_approve" if reply.get("decision") == "allow" else "deny",
