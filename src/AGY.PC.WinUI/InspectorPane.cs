@@ -27,18 +27,16 @@ internal sealed class InspectorPane {
     private readonly Dictionary<string, UIElement> tabViews = new(StringComparer.Ordinal);
     private string activeTab = "md";
 
-    // Tab 1: Unified Markdown / Code Reader + "Show Changes" checkbox + Editor
+    // Tab 1: Unified Markdown / Code Reader + aligned "显示改动" toggle + Editor
     private readonly TextBlock mdTitle = Ui.Title("文档 / 代码阅读器", 13);
-    private readonly CheckBox showChangesCheck = new() {
-        Content = "显示本轮改动",
-        FontSize = 11.5,
-        MinWidth = 0,
-        VerticalAlignment = VerticalAlignment.Center
-    };
+    private readonly Button showChangesBtn;
     private readonly Button mdEditToggle;
     private readonly Button expandBtn;
     private bool wideMode;
+    private bool showChanges;
     private bool mdEditMode;
+    private DateTimeOffset lastRefreshAt = DateTimeOffset.MinValue;
+    private bool refreshScheduled;
     private readonly ScrollViewer mdPreviewScroll;
     private readonly StackPanel mdPreviewHost = new() { Spacing = 10 };
     private readonly TextBox mdEditor = new() {
@@ -141,13 +139,20 @@ internal sealed class InspectorPane {
         Grid.SetRow(div, 1);
         rootGrid.Children.Add(div);
 
-        // Tab 1: Single compact doc bar (title + [x] 显示本轮改动 + 编辑 + ⋯)
+        // Tab 1: Single compact doc bar (title + aligned pill [显示改动] + [编辑] + [⋯])
         mdTitle.TextWrapping = TextWrapping.NoWrap;
         mdTitle.TextTrimming = TextTrimming.CharacterEllipsis;
         mdTitle.VerticalAlignment = VerticalAlignment.Center;
 
-        showChangesCheck.Checked += (_, _) => { if (!mdEditMode) RenderDocumentView(); };
-        showChangesCheck.Unchecked += (_, _) => { if (!mdEditMode) RenderDocumentView(); };
+        showChangesBtn = Ui.Button("显示改动", () => SetShowChanges(!showChanges));
+        showChangesBtn.MinHeight = 26;
+        showChangesBtn.Height = 26;
+        showChangesBtn.Padding = new Thickness(8, 2, 8, 2);
+        showChangesBtn.FontSize = 11.5;
+        showChangesBtn.CornerRadius = new CornerRadius(6);
+        showChangesBtn.BorderThickness = new Thickness(0);
+        showChangesBtn.VerticalAlignment = VerticalAlignment.Center;
+        ToolTipService.SetToolTip(showChangesBtn, "开启后直接在下方以绿/红(+N/-M)标出本轮改动");
 
         mdEditToggle = Ui.Button("编辑", () => SetEditMode(!mdEditMode));
         mdEditToggle.MinHeight = 26;
@@ -156,6 +161,7 @@ internal sealed class InspectorPane {
         mdEditToggle.FontSize = 11.5;
         mdEditToggle.CornerRadius = new CornerRadius(6);
         mdEditToggle.BorderThickness = new Thickness(0);
+        mdEditToggle.VerticalAlignment = VerticalAlignment.Center;
         ToolTipService.SetToolTip(mdEditToggle, "切换 Markdown 源码编辑 / 预览");
 
         var moreMenu = new MenuFlyout();
@@ -205,7 +211,7 @@ internal sealed class InspectorPane {
         mdBar.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
         mdBar.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         mdBar.Children.Add(mdTitle);
-        var modeControls = Ui.Inline(showChangesCheck, mdEditToggle, moreBtn);
+        var modeControls = Ui.Inline(showChangesBtn, mdEditToggle, moreBtn);
         modeControls.Spacing = 4;
         Grid.SetColumn(modeControls, 1);
         mdBar.Children.Add(modeControls);
@@ -303,6 +309,15 @@ internal sealed class InspectorPane {
         RefreshFromWorkspace(force: true);
     }
 
+    private void SetShowChanges(bool enabled) {
+        showChanges = enabled;
+        var activeBg = new SolidColorBrush(Windows.UI.Color.FromArgb(40, 22, 163, 74));
+        var clearBg = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        showChangesBtn.Background = enabled ? activeBg : clearBg;
+        showChangesBtn.Content = enabled ? "✓ 显示改动" : "显示改动";
+        if (!mdEditMode) RenderDocumentView();
+    }
+
     private void SetEditMode(bool edit) {
         mdEditMode = edit;
         mdEditor.Visibility = edit ? Visibility.Visible : Visibility.Collapsed;
@@ -317,15 +332,39 @@ internal sealed class InspectorPane {
     private void RenderDocumentView() {
         mdPreviewHost.Children.Clear();
 
-        // Optional: show current turn changes overlay when checkbox is ticked
-        if (showChangesCheck.IsChecked == true) {
-            var changesPanel = BuildTurnChangesOverlay(currentRemotePath);
-            if (changesPanel is not null) {
-                mdPreviewHost.Children.Add(changesPanel);
+        var raw = mdEditor.Text ?? "";
+        if (showChanges) {
+            var (matchedChange, allChanges) = FindTurnChanges(currentRemotePath);
+            if (matchedChange is not null) {
+                // Directly show this file's green/red (+N -M) inline diff as the primary view — no duplicate file stacked on top!
+                var diffLines = matchedChange.Tools.SelectMany(t => TimelinePresentation.ComputeToolDiff(t).Lines).ToArray();
+                var header = new Grid { ColumnSpacing = 8 };
+                header.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+                header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                header.Children.Add(Ui.SectionLabel("本轮改动视图（绿增 / 红删）"));
+                var badge = MainWindow.RenderDiffBadgePublic(matchedChange.Added, matchedChange.Removed);
+                Grid.SetColumn(badge, 1);
+                header.Children.Add(badge);
+                mdPreviewHost.Children.Add(header);
+                mdPreviewHost.Children.Add(diffLines.Length > 0
+                    ? RenderFastDiffSurface(diffLines)
+                    : Ui.Caption("（暂无行级差异详情）"));
+            } else {
+                // Current file wasn't edited this turn: show full file first, and put turn-wide +N/-M summary BELOW!
+                if (!string.IsNullOrWhiteSpace(raw)) {
+                    mdPreviewHost.Children.Add(string.IsNullOrEmpty(currentRemotePath) || IsMarkdownFile(currentRemotePath)
+                        ? window.RenderMarkdown(raw)
+                        : RenderTraditionalCodeView(raw, highlightStartLine, highlightEndLine));
+                }
             }
+
+            // Always put the turn's edited-files summary (+N -M) cleanly at the BOTTOM (never blocking the top!)
+            if (allChanges is { Length: > 0 }) {
+                mdPreviewHost.Children.Add(BuildBottomChangesSummaryCard(allChanges));
+            }
+            return;
         }
 
-        var raw = mdEditor.Text ?? "";
         if (string.IsNullOrWhiteSpace(raw)) {
             mdPreviewHost.Children.Add(Ui.Caption("（内容为空，点击「编辑」开始输入）"));
             return;
@@ -338,58 +377,92 @@ internal sealed class InspectorPane {
         }
     }
 
-    private UIElement? BuildTurnChangesOverlay(string? filterPath) {
+    private (FileDiffStat? Matched, FileDiffStat[] All) FindTurnChanges(string? filterPath) {
         var latestAssistant = (work.Selected?.Messages ?? []).LastOrDefault(m => m.Role == "assistant");
-        if (latestAssistant is null) return Ui.Caption("当前会话暂无本轮改动记录。");
+        if (latestAssistant is null) return (null, []);
         var turn = TimelinePresentation.Build(latestAssistant, work.Selected?.Running == true);
         var settled = TimelinePresentation.SummarizeSettled(turn.Sections);
-        if (settled.FileChanges.Length == 0) return Ui.Caption("当前轮次未修改任何文件。");
-
+        if (settled.FileChanges.Length == 0) return (null, []);
         var matched = string.IsNullOrWhiteSpace(filterPath)
-            ? settled.FileChanges
-            : settled.FileChanges.Where(fc => PathsMatch(fc.Path, filterPath)).ToArray();
-        var showingAll = matched.Length == 0;
-        var list = showingAll ? settled.FileChanges : matched;
+            ? null
+            : settled.FileChanges.FirstOrDefault(fc => PathsMatch(fc.Path, filterPath));
+        return (matched, settled.FileChanges);
+    }
 
+    private UIElement BuildBottomChangesSummaryCard(FileDiffStat[] changes) {
+        var totalAdd = changes.Sum(c => c.Added);
+        var totalRem = changes.Sum(c => c.Removed);
         var stack = new StackPanel { Spacing = 6 };
-        var headerText = showingAll
-            ? $"本轮改动总览（当前文件未改动 · 共 {settled.FileChanges.Length} 文件 +{settled.TotalAdded} -{settled.TotalRemoved}）"
-            : $"本轮对此文件的改动（+{list.Sum(x => x.Added)} -{list.Sum(x => x.Removed)}）";
-        stack.Children.Add(Ui.SectionLabel(headerText));
+        var head = new Grid { ColumnSpacing = 8 };
+        head.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        head.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        head.Children.Add(Ui.SectionLabel($"本轮改动文件 ({changes.Length})"));
+        var totalBadge = MainWindow.RenderDiffBadgePublic(totalAdd, totalRem);
+        Grid.SetColumn(totalBadge, 1);
+        head.Children.Add(totalBadge);
+        stack.Children.Add(head);
 
-        foreach (var fc in list) {
-            var diffLines = fc.Tools.SelectMany(t => TimelinePresentation.ComputeToolDiff(t).Lines).ToArray();
-            var headerRow = new Grid { ColumnSpacing = 8 };
-            headerRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-            headerRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            var nameTb = Ui.Text(fc.DisplayName, 12);
-            nameTb.FontWeight = new Windows.UI.Text.FontWeight(600);
+        foreach (var fc in changes) {
+            var capturedPath = fc.Path;
+            var capturedName = fc.DisplayName;
+            var row = new Grid { ColumnSpacing = 8 };
+            row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            var nameTb = Ui.Text(capturedName, 12);
             nameTb.TextWrapping = TextWrapping.NoWrap;
             nameTb.TextTrimming = TextTrimming.CharacterEllipsis;
-            headerRow.Children.Add(nameTb);
+            row.Children.Add(nameTb);
             var badge = MainWindow.RenderDiffBadgePublic(fc.Added, fc.Removed);
             Grid.SetColumn(badge, 1);
-            headerRow.Children.Add(badge);
-
-            var diffView = diffLines.Length > 0
-                ? window.RenderUnifiedDiffViewPublic(diffLines)
-                : Ui.Caption("（暂无行级差异详情）");
-            var exp = new Expander {
-                Header = headerRow,
-                IsExpanded = !showingAll || list.Length <= 2,
+            row.Children.Add(badge);
+            var btn = new Button {
+                Content = row,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch,
-                CornerRadius = new CornerRadius(8),
-                Content = new ScrollViewer {
-                    Content = diffView,
-                    HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
-                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-                    MaxHeight = 280
-                }
+                Padding = new Thickness(8, 5, 8, 5),
+                CornerRadius = new CornerRadius(7),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                BorderThickness = new Thickness(1)
             };
-            stack.Children.Add(exp);
+            btn.Click += (_, _) => window.RunNonBlocking(() => OpenRemoteFileAsync(capturedPath, capturedName, enableChangesOverlay: true));
+            stack.Children.Add(btn);
         }
         return Ui.Surface(stack, "CardBackgroundFillColorDefaultBrush", new Thickness(10, 8, 10, 8), 10);
+    }
+
+    private static UIElement RenderFastDiffSurface(DiffLine[] lines) {
+        var greenFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 22, 163, 74));
+        var redFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 239, 68, 68));
+        var mono = new FontFamily("Cascadia Code, Consolas, monospace");
+        var rtb = new RichTextBlock {
+            FontFamily = mono,
+            FontSize = 12.5,
+            TextWrapping = TextWrapping.NoWrap,
+            IsTextSelectionEnabled = true,
+            Padding = new Thickness(8, 6, 10, 8)
+        };
+        var p = new Microsoft.UI.Xaml.Documents.Paragraph();
+        int cap = Math.Min(lines.Length, 400);
+        for (int i = 0; i < cap; i++) {
+            var line = lines[i];
+            var prefix = line.Kind switch { '+' => "+ ", '-' => "- ", _ => "  " };
+            var run = new Microsoft.UI.Xaml.Documents.Run {
+                Text = prefix + Ui.Sanitize(line.Text) + (i + 1 < cap ? "\n" : "")
+            };
+            if (line.Kind == '+') run.Foreground = greenFg;
+            else if (line.Kind == '-') run.Foreground = redFg;
+            p.Inlines.Add(run);
+        }
+        if (lines.Length > cap) {
+            p.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = $"\n… 共 {lines.Length} 行改动，已折叠其余 {lines.Length - cap} 行以保证零卡顿" });
+        }
+        rtb.Blocks.Add(p);
+        var scroller = new ScrollViewer {
+            Content = rtb,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+        };
+        return Ui.Surface(scroller, "CardBackgroundFillColorDefaultBrush", new Thickness(4, 4, 4, 4), 10);
     }
 
     private static bool PathsMatch(string a, string b) {
@@ -400,50 +473,77 @@ internal sealed class InspectorPane {
             || nb.EndsWith("/" + na, StringComparison.OrdinalIgnoreCase);
     }
 
+    // Ultra-fast 2-element code viewer (1 TextBlock for line numbers + 1 RichTextBlock for code) so 1500+ lines never freeze UI!
     private static UIElement RenderTraditionalCodeView(string content, int hlStart, int hlEnd) {
         var lines = content.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
         var mono = new FontFamily("Cascadia Code, Consolas, monospace");
-        var hlBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(42, 59, 130, 246));
-        var rows = new StackPanel { Spacing = 0 };
-        int limit = Math.Min(lines.Length, 1500);
+        var hlFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 96, 165, 250));
+        int limit = Math.Min(lines.Length, 1200);
         int numDigits = Math.Max(3, limit.ToString().Length);
+
+        var nums = new System.Text.StringBuilder(limit * (numDigits + 1));
+        var rtb = new RichTextBlock {
+            FontFamily = mono,
+            FontSize = 12.5,
+            LineHeight = 19,
+            TextWrapping = TextWrapping.NoWrap,
+            IsTextSelectionEnabled = true
+        };
+        var p = new Microsoft.UI.Xaml.Documents.Paragraph();
+        var normalBuf = new System.Text.StringBuilder();
+
+        void FlushNormal() {
+            if (normalBuf.Length == 0) return;
+            p.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = normalBuf.ToString() });
+            normalBuf.Clear();
+        }
+
         for (int i = 0; i < limit; i++) {
             int lineNo = i + 1;
+            nums.Append(lineNo.ToString().PadLeft(numDigits));
+            if (i + 1 < limit) nums.Append('\n');
+            var safeLine = Ui.Sanitize(lines[i]) + (i + 1 < limit ? "\n" : "");
             bool highlighted = hlStart > 0 && lineNo >= hlStart && lineNo <= Math.Max(hlStart, hlEnd);
-            var rowGrid = new Grid { ColumnSpacing = 10, Padding = new Thickness(6, 1, 8, 1) };
-            if (highlighted) rowGrid.Background = hlBrush;
-            rowGrid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            rowGrid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-
-            var numTb = new TextBlock {
-                Text = lineNo.ToString().PadLeft(numDigits),
-                FontFamily = mono,
-                FontSize = 12,
-                Opacity = highlighted ? 0.9 : 0.42,
-                IsTextSelectionEnabled = false
-            };
-            rowGrid.Children.Add(numTb);
-
-            var codeTb = new TextBlock {
-                Text = Ui.Sanitize(lines[i]),
-                FontFamily = mono,
-                FontSize = 12.5,
-                TextWrapping = TextWrapping.NoWrap,
-                IsTextSelectionEnabled = true
-            };
-            Grid.SetColumn(codeTb, 1);
-            rowGrid.Children.Add(codeTb);
-            rows.Children.Add(rowGrid);
+            if (highlighted) {
+                FlushNormal();
+                p.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run {
+                    Text = safeLine,
+                    Foreground = hlFg,
+                    FontWeight = new Windows.UI.Text.FontWeight(600)
+                });
+            } else {
+                normalBuf.Append(safeLine);
+            }
         }
+        FlushNormal();
         if (lines.Length > limit) {
-            rows.Children.Add(Ui.Caption($"… 仅展示前 {limit} 行（共 {lines.Length} 行），可通过右上角「⋯ → 保存到本地」查看完整文件。"));
+            p.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = $"\n… 仅展示前 {limit} 行（共 {lines.Length} 行）" });
         }
+        rtb.Blocks.Add(p);
+
+        var numTb = new TextBlock {
+            Text = nums.ToString(),
+            FontFamily = mono,
+            FontSize = 12.5,
+            LineHeight = 19,
+            Opacity = 0.42,
+            IsTextSelectionEnabled = false,
+            Margin = new Thickness(6, 0, 10, 0)
+        };
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        grid.Children.Add(numTb);
+        Grid.SetColumn(rtb, 1);
+        grid.Children.Add(rtb);
+
         var scroller = new ScrollViewer {
-            Content = rows,
+            Content = grid,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
-        return Ui.Surface(scroller, "CardBackgroundFillColorDefaultBrush", new Thickness(4, 6, 4, 6), 10);
+        return Ui.Surface(scroller, "CardBackgroundFillColorDefaultBrush", new Thickness(4, 8, 8, 8), 10);
     }
 
     public async Task OpenRemoteFileAsync(string remotePath, string? displayName = null, bool enableChangesOverlay = false) {
@@ -459,7 +559,7 @@ internal sealed class InspectorPane {
             return;
         }
         SelectTab("md");
-        if (enableChangesOverlay) showChangesCheck.IsChecked = true;
+        if (enableChangesOverlay && !showChanges) SetShowChanges(true);
         var name = !string.IsNullOrWhiteSpace(displayName) ? displayName : Path.GetFileName(cleanPath);
         currentRemotePath = cleanPath;
         currentDocName = string.IsNullOrWhiteSpace(name) ? "document.md" : name;
@@ -508,14 +608,28 @@ internal sealed class InspectorPane {
 
     public void RefreshFromWorkspace(bool force = false) {
         var sel = work.Selected;
-        var key = $"{sel?.Id}:{sel?.Revision}:{sel?.Running}:{work.HybridOutputs.Length}:{work.HybridStatus}:{work.Notice}:{activeTab}:{showChangesCheck.IsChecked}";
+        var key = $"{sel?.Id}:{sel?.Revision}:{sel?.Running}:{work.HybridOutputs.Length}:{work.HybridStatus}:{work.Notice}:{activeTab}:{showChanges}";
         if (!force && key == lastSyncKey) return;
+
+        // Throttle inspector refreshes during live streaming (600ms) so SSE ticks never stutter or freeze the UI thread.
+        var now = DateTimeOffset.UtcNow;
+        if (!force && sel?.Running == true && (now - lastRefreshAt).TotalMilliseconds < 600) {
+            if (!refreshScheduled) {
+                refreshScheduled = true;
+                _ = Task.Delay(620).ContinueWith(_ => window.DispatcherQueue.TryEnqueue(() => {
+                    refreshScheduled = false;
+                    RefreshFromWorkspace(force: true);
+                }));
+            }
+            return;
+        }
         lastSyncKey = key;
+        lastRefreshAt = now;
 
         if (activeTab == "artifacts") RenderArtifactsTab();
         else if (activeTab == "notices") RenderNoticesTab();
         else if (activeTab == "todo") RenderTodoTab();
-        else if (activeTab == "md" && !mdEditMode && showChangesCheck.IsChecked == true) RenderDocumentView();
+        else if (activeTab == "md" && !mdEditMode && showChanges) RenderDocumentView();
     }
 
     private void RenderArtifactsTab() {
