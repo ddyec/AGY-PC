@@ -39,7 +39,7 @@
 
 ## 4. 网络稳定性、发送对账与直连原则
 
-- **直连优先、零代理依赖**：优先使用服务器直连 HTTPS（`https://agy-direct.yectech.uk`，Cloudflare DNS 灰云直连 + Caddy 自动 TLS + SSE `flush_interval -1`），不依赖 Cloudflare 代理层，也不要求用户开启代理。
+- **直连优先、零代理依赖**：优先使用服务器直连 HTTPS（Cloudflare DNS 灰云直连 + Caddy 自动 TLS + SSE `flush_interval -1`），不依赖 Cloudflare 代理层，也不要求用户开启代理。
 - **长连接保活**：`NetworkTransport.cs` 与 `GatewayClient.cs` 保持 HTTP/2 多路复用、`KeepAlivePingPolicy.Always`（20s PING / 10s 超时）与底层 TCP Keep-Alive。
 - **防止卡在「消息发送」**：`POST /messages` 断连超时时自动执行只读 `GET /v1/sessions/{id}` 对账（绝不自动重发）；SSE 断开或超时立即回退一次 `GET` 拉取最新快照。
 - **无人值守在线**：启动自动连接带退避重试，连接后自动载入最近活跃/运行中的 Session，确保不在电脑旁也能持续接收远程指令。
