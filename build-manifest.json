@@ -1,5 +1,5 @@
 {
-  "version": "2.0.0-beta.6",
+  "version": "2.0.0-beta.24",
   "uiFramework": "WinUI 3",
   "windowsAppSDK": "2.6.4",
   "dotnetSDK": "10.0.403",

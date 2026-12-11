@@ -48,10 +48,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "v$ver"
           $zip = "dist/AGY-PC-$ver-win-x64.zip"
-          if (Test-Path $zip) {
-            gh release upload "v$ver" $zip --clobber 2>$null
-            if ($LASTEXITCODE -ne 0) {
-              Write-Host "Release v$ver not created yet or upload skipped."
-            }
+          if (-not (Test-Path $zip)) { throw "Package not found: $zip" }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $zip --clobber
+          } else {
+            gh release create $tag $zip --prerelease --title "AGY-PC $tag" --generate-notes
           }
+          exit 0
