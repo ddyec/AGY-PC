@@ -3398,25 +3398,34 @@ internal sealed class MainWindow : Window {
                     i++;
                 }
                 var code = string.Join("\n", codeLines);
-                var box = new TextBox {
-                    Text = code,
-                    IsReadOnly = true,
-                    AcceptsReturn = true,
+                var codeTb = new TextBlock {
+                    Text = Ui.Sanitize(code),
+                    IsTextSelectionEnabled = true,
                     TextWrapping = TextWrapping.Wrap,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                     FontFamily = new FontFamily("Cascadia Code, Consolas, monospace"),
                     FontSize = 12.5,
-                    MaxHeight = 420,
+                    LineHeight = 19,
                     Padding = new Thickness(12, 10, 12, 10)
                 };
-                Ui.CleanEditableBox(box);
-                ScrollViewer.SetHorizontalScrollBarVisibility(box, ScrollBarVisibility.Auto);
+                var codeScroll = new ScrollViewer {
+                    Content = codeTb,
+                    MaxHeight = 420,
+                    HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                    HorizontalScrollMode = ScrollMode.Disabled,
+                    VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                    VerticalScrollMode = ScrollMode.Auto
+                };
                 var wrapped = true;
                 Button? wrapBtn = null;
-                wrapBtn = Ui.ToolbarButton("换行", null, "切换自动换行 / 横向滚动", () => {
+                wrapBtn = Ui.ToolbarButton("已换行", null, "点击切换 自动换行 / 横向滚动", () => {
                     wrapped = !wrapped;
-                    box.TextWrapping = wrapped ? TextWrapping.Wrap : TextWrapping.NoWrap;
-                    if (wrapBtn is not null) wrapBtn.Content = Ui.Text(wrapped ? "换行" : "滚动", 12);
+                    codeTb.TextWrapping = wrapped ? TextWrapping.Wrap : TextWrapping.NoWrap;
+                    codeScroll.HorizontalScrollBarVisibility = wrapped ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto;
+                    codeScroll.HorizontalScrollMode = wrapped ? ScrollMode.Disabled : ScrollMode.Auto;
+                    codeTb.InvalidateMeasure();
+                    codeScroll.InvalidateMeasure();
+                    if (wrapBtn is not null) wrapBtn.Content = Ui.Text(wrapped ? "已换行" : "不换行", 12);
                 });
                 wrapBtn.BorderThickness = new Thickness(0);
                 wrapBtn.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
@@ -3449,7 +3458,7 @@ internal sealed class MainWindow : Window {
                 Grid.SetColumn(codeTools, 1);
                 codeTop.Children.Add(codeTools);
 
-                var codeStack = Ui.Stack(codeTop, Ui.Divider(), box);
+                var codeStack = Ui.Stack(codeTop, Ui.Divider(), codeScroll);
                 codeStack.Spacing = 0;
                 var codeCard = Ui.Surface(codeStack, "LayerFillColorAltBrush", new Thickness(0), 10);
                 panel.Children.Add(codeCard);
