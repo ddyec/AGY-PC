@@ -21,6 +21,15 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Read Version from csproj
+        id: meta
+        shell: pwsh
+        run: |
+          $csproj = [xml](Get-Content 'src/AGY.PC.WinUI/AGY.PC.WinUI.csproj')
+          $ver = ($csproj.Project.PropertyGroup.Version | Where-Object { $_ } | Select-Object -First 1).Trim()
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Host "Detected AGY-PC version: $ver"
+
       - name: Build and Package WinUI 3 (win-x64, SkipUiCheck)
         shell: pwsh
         run: |
@@ -29,8 +38,8 @@ jobs:
       - name: Upload Prebuilt Windows Package Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: AGY-PC-2.0.0-beta.14-win-x64
-          path: dist/AGY-PC-2.0.0-beta.14-win-x64.zip
+          name: AGY-PC-${{ steps.meta.outputs.version }}-win-x64
+          path: dist/AGY-PC-${{ steps.meta.outputs.version }}-win-x64.zip
           if-no-files-found: error
 
       - name: Attach Prebuilt Windows Package to GitHub Release
@@ -38,10 +47,11 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $zip = "dist/AGY-PC-2.0.0-beta.14-win-x64.zip"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $zip = "dist/AGY-PC-$ver-win-x64.zip"
           if (Test-Path $zip) {
-            gh release upload v2.0.0-beta.14 $zip --clobber 2>$null
+            gh release upload "v$ver" $zip --clobber 2>$null
             if ($LASTEXITCODE -ne 0) {
-              Write-Host "Release v2.0.0-beta.14 not created yet or upload skipped."
+              Write-Host "Release v$ver not created yet or upload skipped."
             }
           }
