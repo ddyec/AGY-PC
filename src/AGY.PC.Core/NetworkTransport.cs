@@ -7,7 +7,7 @@ using System.Text.Json;
 
 namespace AGY.PC.Core;
 
-public sealed record NetworkSettings(bool UseDoh = true, string Provider = "Cloudflare", bool SystemFallback = true, string? CustomUrl = null, string? ProxyUrl = null) {
+public sealed record NetworkSettings(bool UseDoh = true, string Provider = "AliDNS", bool SystemFallback = true, string? CustomUrl = null, string? ProxyUrl = null) {
     public void Validate() {
         if (!string.IsNullOrWhiteSpace(ProxyUrl) && !ProxyUrl.Trim().Equals("direct", StringComparison.OrdinalIgnoreCase)) {
             if (!Uri.TryCreate(ProxyUrl.Trim(), UriKind.Absolute, out var proxyUri) || (proxyUri.Scheme != "http" && proxyUri.Scheme != "https" && proxyUri.Scheme != "socks5"))

@@ -1024,16 +1024,27 @@ public sealed class Workspace(IStateStore store) : IDisposable {
             var arch = System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x86_64";
             var elevated = IsElevated;
             var scpAvail = ScpAvailable;
-            int backoffMs = 1500;
+            int errorBackoffMs = 1000;
+            const int longPollWaitSeconds = 20;
             while (!ct.IsCancellationRequested) {
+                int delayMs = 250;
                 try {
                     await FlushResultOutboxAsync(api, expectedProfile, ct).ConfigureAwait(false);
-                    var pollBody = new { deviceID = id, platform = "windows", architecture = arch, tools = detectedTools, elevated, scpAvailable = scpAvail };
-                    var dispatch = await api.JsonAsync<BuildDispatch>($"devices/{id}/poll", HttpMethod.Post, pollBody, ct: ct).ConfigureAwait(false);
+                    var pollBody = new { deviceID = id, platform = "windows", architecture = arch, tools = detectedTools, elevated, scpAvailable = scpAvail, waitSeconds = longPollWaitSeconds };
+                    var startedAt = Environment.TickCount64;
+                    var dispatch = await api.JsonAsync<BuildDispatch>(
+                        $"devices/{id}/poll",
+                        HttpMethod.Post,
+                        pollBody,
+                        query: new Dictionary<string, string> { ["wait"] = longPollWaitSeconds.ToString() },
+                        ct: ct,
+                        timeout: TimeSpan.FromSeconds(longPollWaitSeconds + 8)).ConfigureAwait(false);
+                    var elapsedMs = Environment.TickCount64 - startedAt;
                     if (dispatch.AccountProfile != expectedProfile) { StopHybridWorker(); Publish(); return; }
-                    backoffMs = 1500;
+                    errorBackoffMs = 1000;
                     if (dispatch.Job is { } job && !string.IsNullOrEmpty(dispatch.Lease)) {
                         await ExecuteHybridJobAsync(api, job, dispatch.Lease, expectedProfile, ct).ConfigureAwait(false);
+                        delayMs = 250;
                     } else {
                         var badge = elevated ? "管理员权限" : "标准权限";
                         var readyStatus = $"AI 自动构建已就绪 · Windows ({arch}) · {badge}";
@@ -1041,6 +1052,8 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                             HybridStatus = readyStatus;
                             Publish();
                         }
+                        // Long-polling servers hold the request; reconnect quickly. Legacy short-poll servers return immediately; keep 1.5s cadence.
+                        delayMs = elapsedMs >= 1500 ? 250 : 1500;
                     }
                 } catch (OperationCanceledException) when (ct.IsCancellationRequested) {
                     return;
@@ -1050,9 +1063,10 @@ public sealed class Workspace(IStateStore store) : IDisposable {
                         HybridStatus = errStatus;
                         Publish();
                     }
-                    backoffMs = Math.Min(8000, backoffMs + 1000);
+                    delayMs = errorBackoffMs;
+                    errorBackoffMs = Math.Min(3000, errorBackoffMs + 500);
                 }
-                await Task.Delay(backoffMs, ct).ConfigureAwait(false);
+                await Task.Delay(delayMs, ct).ConfigureAwait(false);
             }
         } catch (OperationCanceledException) { }
     }

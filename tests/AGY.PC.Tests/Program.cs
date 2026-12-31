@@ -391,6 +391,45 @@ static class Program {
             await engine.FlushPersistenceAsync(()=>Interlocked.Increment(ref writes),TimeSpan.FromSeconds(2));
             Assert(writes>=1,"background persistence lane executes off-UI");
         });
+        Test("ToolExecutionAnalyzer formats commands, exit codes, reads, checklists and device builds intuitively",()=>{
+            var chainedCmd=new ToolCall(
+                "10","run_command","DONE",
+                JsonSerializer.SerializeToElement(new{CommandLine="/home/ubuntu/.local/bin/gh pr list -R ddyec/stillward-ui-v2 --state open; git -C /home/ubuntu/test/stillward-ui-draft status -sb"}),
+                "Command exited with code 0.",false);
+            var m1=ToolExecutionAnalyzer.Analyze(chainedCmd);
+            Assert(m1.Category==ToolCategory.Command&&m1.ExitCode==0&&m1.OutcomeTone==ToolOutcomeTone.Success,"exit 0 recognized");
+            Assert(m1.CommandSegments.Length==2&&m1.Headline.StartsWith("gh pr list")&&m1.Headline.EndsWith("(+1)"),"chained command split and binary prefix cleaned");
+            Assert(m1.OutputBody==""&&m1.OutcomeBadge=="退出码 0"&&m1.EmptyOutputHint.Contains("退出码 0"),"clean empty output hint");
+
+            var failedCmd=new ToolCall(
+                "11","run_command","DONE",
+                JsonSerializer.SerializeToElement(new{CommandLine="cd /home/ubuntu/test/AGY-PC && dotnet build",toolSummary="编译客户端"}),
+                "Command exited with code 1.\n\nCommand output:\nerror CS1002: ; expected\nBuild FAILED.",true);
+            var m2=ToolExecutionAnalyzer.Analyze(failedCmd);
+            Assert(m2.Headline=="编译客户端"&&m2.WorkingDirectory=="/home/ubuntu/test/AGY-PC"&&m2.ExitCode==1&&m2.OutcomeTone==ToolOutcomeTone.Error,"summary, cwd and failure exit parsed");
+            Assert(m2.OutputLineCount==2&&m2.OutputBody.StartsWith("error CS1002"),"redundant Command output header stripped");
+
+            var readTool=new ToolCall(
+                "12","read_file","DONE",
+                JsonSerializer.SerializeToElement(new{Path="/home/ubuntu/test/AGY-PC/AGENTS.md",StartLine=1,EndLine=64}),
+                "Showing lines 1-64 of 64\n# AGY-PC\nline 2",false);
+            var m3=ToolExecutionAnalyzer.Analyze(readTool);
+            Assert(m3.Category==ToolCategory.Read&&m3.OutcomeBadge=="64 行"&&m3.LineRangeLabel=="全文共 64 行"&&m3.OutputBody.StartsWith("# AGY-PC"),"read_file strips Showing lines header");
+
+            var stepsTool=new ToolCall(
+                "13","update_steps","DONE",
+                JsonSerializer.SerializeToElement(new{steps=new[]{new{title="调研结构",status="done"},new{title="美化执行卡片",status="in_progress"},new{title="实机编译",status="pending"}}}),
+                "OK",false);
+            var m4=ToolExecutionAnalyzer.Analyze(stepsTool);
+            Assert(m4.Category==ToolCategory.Checklist&&m4.ChecklistSteps.Length==3&&m4.Headline=="美化执行卡片"&&m4.OutcomeBadge=="1/3 完成","checklist parsed into structured items");
+
+            var buildTool=new ToolCall(
+                "14","mcp_agy-connected-devices_connected_device_build","DONE",
+                JsonSerializer.SerializeToElement(new{command="dotnet build",subdirectory="AGY-PC",platform="windows",toolSummary="Windows 编译"}),
+                "{\"status\":\"succeeded\",\"result\":{\"exitCode\":0,\"durationMs\":4200,\"log\":\"Build succeeded.\\n0 Warning(s)\\n0 Error(s)\"}}",false);
+            var m5=ToolExecutionAnalyzer.Analyze(buildTool);
+            Assert(m5.Category==ToolCategory.DeviceBuild&&m5.ExitCode==0&&m5.OutcomeTone==ToolOutcomeTone.Success&&m5.OutputBody.Contains("Build succeeded."), "device build log extracted from JSON");
+        });
         Console.WriteLine($"{passed} meaningful checks passed.");
     }
     sealed class DnsFake:HttpMessageHandler {

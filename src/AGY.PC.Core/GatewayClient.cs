@@ -54,8 +54,8 @@ public sealed class GatewayClient : IDisposable {
         }
         throw new GatewayException((int)response.StatusCode,message);
     }
-    public async Task<T> JsonAsync<T>(string path, HttpMethod? method = null, object? body = null, Dictionary<string,string>? query = null, CancellationToken ct = default) {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(TimeSpan.FromSeconds(65));
+    public async Task<T> JsonAsync<T>(string path, HttpMethod? method = null, object? body = null, Dictionary<string,string>? query = null, CancellationToken ct = default, TimeSpan? timeout = null) {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct); deadline.CancelAfter(timeout ?? TimeSpan.FromSeconds(65));
         using var request = Request(path,method ?? HttpMethod.Get,query);
         if (body is not null) request.Content = new StringContent(JsonSerializer.Serialize(body,Wire.Json),Encoding.UTF8,"application/json");
         using var response = await http.SendAsync(request,deadline.Token).ConfigureAwait(false);

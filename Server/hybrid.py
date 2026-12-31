@@ -38,12 +38,16 @@ def classify_windows_danger(command: str) -> list[str]:
 
 
 class HybridBroker:
-    DEVICE_TTL = 45.0
+    DEVICE_TTL = 90.0
+    PROBE_FRESH_SECONDS = 10.0
+    MAX_LONG_POLL_SECONDS = 25.0
 
     def __init__(self, gateway, timeout=1200, lease=180):
         self.gateway, self.timeout, self.lease = gateway, timeout, lease
         self.lock = threading.RLock(); self.devices = {}; self.jobs = {}; self.contexts = {}
         self.probes = {}  # deviceID -> {'nonce': str, 'event': Event, 'acked': bool}
+        self.waiters = {}  # deviceID -> {'event': Event, 'superseded': bool}
+        self._closed = False
         self.directory = tempfile.TemporaryDirectory(prefix='agy-build-')
         self.path = str(Path(self.directory.name)/'tool.sock')
         broker = self
@@ -120,6 +124,7 @@ class HybridBroker:
             for d in ordered:
                 item = {k:v for k,v in d.items() if k!='seen'}
                 item['lastSeenAgo'] = round(max(0.0, now - d['seen']), 1)
+                item['longPolling'] = d['deviceID'] in self.waiters
                 devices.append(item)
         return {
             'devices':devices,
@@ -144,12 +149,15 @@ class HybridBroker:
             ]
         return items[-limit:]
 
-    def _probe_device(self, device_id, wait_seconds=4.5):
-        """Real-time liveness probe: if device hasn't polled in the last 3s, issue a probe nonce and wait for ACK."""
+    def _probe_device(self, device_id, wait_seconds=5.0):
+        """Real-time liveness probe: active long-poll waiters pass immediately; otherwise wait for next poll ACK."""
         now = time.monotonic()
         with self.lock:
+            waiter = self.waiters.get(device_id)
+            if waiter is not None and not waiter.get('superseded'):
+                return True
             latest = max((d['seen'] for (_, did), d in self.devices.items() if did == device_id), default=0.0)
-            if now - latest <= 3.0:
+            if now - latest <= self.PROBE_FRESH_SECONDS:
                 return True
             nonce = secrets.token_urlsafe(12)
             ev = threading.Event()
@@ -158,6 +166,9 @@ class HybridBroker:
         with self.lock:
             entry = self.probes.pop(device_id, None)
             if entry and entry.get('acked'):
+                return True
+            waiter = self.waiters.get(device_id)
+            if waiter is not None and not waiter.get('superseded'):
                 return True
             latest_after = max((d['seen'] for (_, did), d in self.devices.items() if did == device_id), default=0.0)
             return (time.monotonic() - latest_after) < self.DEVICE_TTL
@@ -220,6 +231,9 @@ class HybridBroker:
                 'state':'queued','deadline':time.time()+self.timeout,'_token':token,'_lease':time.monotonic()+self.lease
             }
             self.jobs[jid]=job
+            waiter = self.waiters.get(device)
+            if waiter is not None:
+                waiter['event'].set()
         while True:
             with self.lock:
                 if job['state'] not in ('queued','running'):return {k:v for k,v in job.items() if not k.startswith('_')}
@@ -227,32 +241,81 @@ class HybridBroker:
                     job.update(state='failed',error=f'{platform_label} disconnected or timed out; execution may have started. Not retried.');continue
             time.sleep(.2)
 
-    def poll(self,device,body=None):
+    def _touch_and_claim(self, device, body=None):
+        """Must be called under self.lock. Refreshes device heartbeat, acks probes, and claims a queued job if present."""
+        now = time.monotonic()
+        if isinstance(body, dict) and (body.get('platform'), body.get('architecture')) in self.ALLOWED_PLATFORMS:
+            tools = body.get('tools', [])
+            if isinstance(tools, list) and len(tools) <= 24 and all(t in self.ALLOWED_TOOLS for t in tools):
+                try:
+                    uuid.UUID(device)
+                    self.devices[('*', device)] = {
+                        'deviceID': device, 'platform': body.get('platform'), 'architecture': body.get('architecture'),
+                        'tools': tools, 'elevated': bool(body.get('elevated', False)),
+                        'scpAvailable': bool(body.get('scpAvailable', False)), 'seen': now
+                    }
+                except (ValueError, TypeError, AttributeError):
+                    pass
+        for (sid, did), d in self.devices.items():
+            if did == device:
+                d['seen'] = now
+        probe = self.probes.get(device)
+        if probe is not None:
+            probe['acked'] = True
+            probe['event'].set()
+        for j in self.jobs.values():
+            if j['deviceID'] == device and j['state'] == 'queued':
+                if now > j['_lease'] or time.time() > j['deadline']:
+                    j.update(state='failed', error='Dispatch expired')
+                    continue
+                j.update(state='running', _nonce=secrets.token_urlsafe(24), _lease=now + self.lease)
+                return {'job': {k: v for k, v in j.items() if not k.startswith('_')}, 'lease': j['_nonce'], 'accountProfile': self.gateway.account_profile}
+        return None
+
+    def poll(self, device, body=None, wait_seconds=0.0):
+        try:
+            wait = float(wait_seconds or (body.get('waitSeconds', 0.0) if isinstance(body, dict) else 0.0))
+        except (TypeError, ValueError):
+            wait = 0.0
+        wait = max(0.0, min(wait, self.MAX_LONG_POLL_SECONDS))
+
         with self.lock:
-            if isinstance(body,dict) and (body.get('platform'),body.get('architecture')) in self.ALLOWED_PLATFORMS:
-                tools=body.get('tools',[])
-                if isinstance(tools,list) and len(tools)<=24 and all(t in self.ALLOWED_TOOLS for t in tools):
-                    try:
-                        uuid.UUID(device)
-                        self.devices[('*',device)]={
-                            'deviceID':device,'platform':body.get('platform'),'architecture':body.get('architecture'),
-                            'tools':tools,'elevated':bool(body.get('elevated',False)),
-                            'scpAvailable':bool(body.get('scpAvailable',False)),'seen':time.monotonic()
-                        }
-                    except (ValueError,TypeError,AttributeError):
-                        pass
-            for (sid,did),d in self.devices.items():
-                if did==device:d['seen']=time.monotonic()
-            probe = self.probes.get(device)
-            if probe is not None:
-                probe['acked'] = True
-                probe['event'].set()
-            for j in self.jobs.values():
-                if j['deviceID']==device and j['state']=='queued':
-                    if time.monotonic()>j['_lease'] or time.time()>j['deadline']:j.update(state='failed',error='Dispatch expired');continue
-                    j.update(state='running',_nonce=secrets.token_urlsafe(24),_lease=time.monotonic()+self.lease)
-                    return {'job':{k:v for k,v in j.items() if not k.startswith('_')},'lease':j['_nonce'],'accountProfile':self.gateway.account_profile}
-        return {'job':None,'accountProfile':self.gateway.account_profile}
+            claimed = self._touch_and_claim(device, body)
+            if claimed is not None:
+                return claimed
+            if wait <= 0.0 or self._closed:
+                return {'job': None, 'accountProfile': self.gateway.account_profile}
+            prev = self.waiters.get(device)
+            if prev is not None:
+                prev['superseded'] = True
+                prev['event'].set()
+            waiter = {'event': threading.Event(), 'superseded': False}
+            self.waiters[device] = waiter
+
+        deadline = time.monotonic() + wait
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                waiter['event'].wait(min(5.0, remaining))
+                with self.lock:
+                    if self._closed or waiter['superseded']:
+                        break
+                    waiter['event'].clear()
+                    claimed = self._touch_and_claim(device, None)
+                    if claimed is not None:
+                        return claimed
+        finally:
+            with self.lock:
+                if self.waiters.get(device) is waiter:
+                    del self.waiters[device]
+                if not waiter['superseded']:
+                    now = time.monotonic()
+                    for (_, did), d in self.devices.items():
+                        if did == device:
+                            d['seen'] = now
+        return {'job': None, 'accountProfile': self.gateway.account_profile}
 
     def authorize_snapshot(self,sid,jid,nonce):
         with self.lock:
@@ -299,6 +362,11 @@ class HybridBroker:
             return {'active':True,'accountProfile':self.gateway.account_profile}
 
     def close(self):
-        with self.lock: tokens=list(self.contexts)
-        for t in tokens:self.finish(t)
-        self.server.shutdown();self.server.server_close();self.directory.cleanup()
+        with self.lock:
+            self._closed = True
+            tokens = list(self.contexts)
+            for waiter in self.waiters.values():
+                waiter['superseded'] = True
+                waiter['event'].set()
+        for t in tokens: self.finish(t)
+        self.server.shutdown(); self.server.server_close(); self.directory.cleanup()

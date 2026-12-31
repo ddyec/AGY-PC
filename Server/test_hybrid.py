@@ -271,6 +271,45 @@ print(json.dumps({"event":"result","result":{"status":"SUCCESS","response":resul
             skipped = json.loads(zf.read('.agy-skipped-files.json').decode('utf-8'))
             self.assertTrue(any(f['relative'] == 'app.dmg' for f in skipped['files']))
 
+    def test_long_poll_wakes_immediately_and_supersedes_stale_waiter(self):
+        # 1. Active long-poll waiter bypasses probe delay and receives job immediately
+        self.b.devices[(self.sid, self.device)]['seen'] -= 20.0
+        poll_result = {}
+        def waiter():
+            poll_result['reply'] = self.b.poll(self.device, {'waitSeconds': 5})
+        wt = threading.Thread(target=waiter)
+        wt.start()
+        deadline = time.monotonic() + 2
+        while self.device not in self.b.waiters and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIn(self.device, self.b.waiters)
+        self.assertTrue(self.b.inspect(self.sid)['devices'][0]['longPolling'])
+
+        t0 = time.monotonic()
+        bt, build_result = self.start_build({'command': 'echo fast'})
+        wt.join(2)
+        elapsed = time.monotonic() - t0
+        self.assertFalse(wt.is_alive())
+        self.assertLess(elapsed, 1.5)
+        job = poll_result['reply']['job']
+        self.assertIsNotNone(job)
+        self.b.update(job['id'], {'lease': poll_result['reply']['lease'], 'complete': True, 'result': {'exitCode': 0, 'log': 'fast', 'attachments': []}})
+        bt.join(2)
+        self.assertEqual(build_result['value']['state'], 'completed')
+
+        # 2. A newer long-poll supersedes an older stale waiter immediately
+        old_res = {}
+        wt_old = threading.Thread(target=lambda: old_res.setdefault('reply', self.b.poll(self.device, {'waitSeconds': 5})))
+        wt_old.start()
+        deadline = time.monotonic() + 2
+        while self.device not in self.b.waiters and time.monotonic() < deadline:
+            time.sleep(0.01)
+        new_reply = self.b.poll(self.device, {'waitSeconds': 0.1})
+        wt_old.join(1.5)
+        self.assertFalse(wt_old.is_alive())
+        self.assertIsNone(old_res['reply']['job'])
+        self.assertIsNone(new_reply['job'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1187,7 +1187,13 @@ class Handler(BaseHTTPRequestHandler):
                 if device_register and self.command == "POST":
                     return self.respond(200, gateway.hybrid.register(device_register[1],body))
                 if device_poll and self.command == "POST":
-                    return self.respond(200, gateway.hybrid.poll(device_poll[1], body))
+                    try:
+                        wait_sec = float(query.get("wait", [body.get("waitSeconds", 0)])[0])
+                    except (TypeError, ValueError, IndexError):
+                        wait_sec = 0.0
+                    if wait_sec > 0:
+                        self.connection.settimeout(max(30, min(wait_sec, gateway.hybrid.MAX_LONG_POLL_SECONDS) + 15))
+                    return self.respond(200, gateway.hybrid.poll(device_poll[1], body, wait_seconds=wait_sec))
                 if build_update and self.command == "POST":
                     return self.respond(200, gateway.hybrid.update(build_update[1],body))
             except HybridError as error:
